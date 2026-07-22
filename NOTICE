@@ -1,0 +1,27 @@
+OCS2 Perceptive Nonlinear-MPC for the Unitree Go2 — bring-up patches + tooling
+Copyright 2026 Khaled Al Sweid (American University of Beirut)
+
+This repository contains ORIGINAL work (the scripts under tools/, the patch/diff
+files under patches/, the figures and documentation) that BUILDS ON several
+third-party open-source projects and one academic method. It does not include a
+copy of those projects; it patches them. Full details in ATTRIBUTION.md.
+
+The controller this repository configures and patches implements the Nonlinear
+Model Predictive Control method of:
+
+    R. Grandia, F. Jenelten, S. Yang, F. Farshidian, and M. Hutter,
+    "Perceptive Locomotion Through Nonlinear Model-Predictive Control,"
+    IEEE Transactions on Robotics, vol. 39, no. 5, pp. 3402-3421, 2023.
+    doi:10.1109/TRO.2023.3275384
+
+built on the OCS2 optimal-control toolbox (F. Farshidian et al.,
+https://github.com/leggedrobotics/ocs2).
+
+Upstream software this work depends on / patches (each under its own license):
+  - legubiao/quadruped_ros2_control  — Apache-2.0
+  - legubiao/ocs2_ros2               — see upstream repository
+  - leggedrobotics/ocs2              — BSD-3-Clause
+  - ANYbotics/grid_map               — BSD-3-Clause
+
+Please cite the paper and the OCS2 toolbox in any publication that uses this
+work. See ATTRIBUTION.md and CITATION.cff.

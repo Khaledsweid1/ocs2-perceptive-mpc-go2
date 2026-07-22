@@ -1,0 +1,719 @@
+diff --git a/controllers/ocs2_quadruped_controller/CMakeLists.txt b/controllers/ocs2_quadruped_controller/CMakeLists.txt
+index 39c656b..c52d206 100644
+--- a/controllers/ocs2_quadruped_controller/CMakeLists.txt
++++ b/controllers/ocs2_quadruped_controller/CMakeLists.txt
+@@ -33,6 +33,9 @@ find_package(ament_cmake REQUIRED)
+ foreach (Dependency IN ITEMS ${CONTROLLER_INCLUDE_DEPENDS})
+     find_package(${Dependency} REQUIRED)
+ endforeach ()
++# grid_map_sdf's headers need PCL, but the binary jazzy package does not
++# propagate the PCL include dirs to downstream targets.
++find_package(PCL REQUIRED COMPONENTS common)
+ 
+ add_library(${PROJECT_NAME} SHARED
+         src/Ocs2QuadrupedController.cpp
+@@ -77,6 +80,7 @@ add_library(${PROJECT_NAME} SHARED
+ target_include_directories(${PROJECT_NAME}
+         PUBLIC
+         ${qpOASES_INCLUDE_DIR}
++        ${PCL_INCLUDE_DIRS}
+         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
+         "$<INSTALL_INTERFACE:include/${PROJECT_NAME}>"
+         PRIVATE
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/FSM/StateOCS2.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/FSM/StateOCS2.h
+index 8c077f5..3c1da8f 100644
+--- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/FSM/StateOCS2.h
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/FSM/StateOCS2.h
+@@ -51,6 +51,18 @@ namespace ocs2::legged_robot
+         double default_kp_ = 0;
+         double default_kd_ = 6;
+ 
++        // Position-PD stand-up ramp before handing the joints to the MPC/WBC.
++        // The plant (unitree_mujoco) spawns the robot folded and OCS2 has no get-up
++        // behaviour, so we ramp to the nominal stance first, then start the MPC.
++        void standUpStep();
++        bool standing_up_ = true;
++        double stand_percent_ = 0.0;
++        double stand_duration_ = 0.0;                 // set from control frequency in enter()
++        double stand_kp_ = 80.0;
++        double stand_kd_ = 3.5;
++        std::array<double, 12> stand_start_pos_{};
++        std::array<double, 12> stand_target_pos_{};   // nominal stance (hip,thigh,calf per leg)
++
+         vector_t optimized_state_, optimized_input_;
+     };
+ }
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/CtrlComponent.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/CtrlComponent.h
+index 2cec804..0149c04 100644
+--- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/CtrlComponent.h
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/CtrlComponent.h
+@@ -63,6 +63,8 @@ namespace ocs2::legged_robot
+         void setupMrt();
+ 
+         bool enable_perceptive_ = false;
++        bool contact_from_gait_ = false;   // source estimator contact from the gait schedule (plants w/o foot-force sensors)
++        int mpc_settle_steps_ = 0;         // after stand-up hand-off, hold zero velocity for this many control steps
+         CtrlInterfaces& ctrl_interfaces_;
+         std::unique_ptr<StateEstimateBase> estimator_;
+         std::unique_ptr<CentroidalModelRbdConversions> rbd_conversions_;
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h
+index c6956b8..fe4f129 100644
+--- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h
+@@ -28,6 +28,10 @@ namespace ocs2::legged_robot
+ 
+         void update(SystemObservation& observation);
+ 
++        // While held, the velocity command is forced to zero (the MPC stabilizes a standing pose
++        // at the nominal height). Used for a settle window right after the stand-up hand-off.
++        void setHold(bool hold) { hold_ = hold; }
++
+     private:
+         TargetTrajectories targetPoseToTargetTrajectories(const vector_t& targetPose,
+                                                           const SystemObservation& observation,
+@@ -58,6 +62,14 @@ namespace ocs2::legged_robot
+         rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr twist_sub_;
+         realtime_tools::RealtimeBuffer<geometry_msgs::msg::Twist> buffer_;
+         int twist_count = 0;
++        bool hold_ = false;
++
++        // Heading hold: velocity commands carry no yaw reference, so the base yaw random-walks and
++        // the robot curves off course. When there is no explicit yaw command, drive the yaw back to
++        // a held reference (updated while actively turning).
++        bool heading_hold_ = true;
++        bool heading_ref_set_ = false;
++        scalar_t heading_ref_ = 0.0;
+ 
+         vector_t default_joint_state_{};
+         scalar_t command_height_{};
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/GroundTruth.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/GroundTruth.h
+index 1f2456c..0dd0a0c 100644
+--- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/GroundTruth.h
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/GroundTruth.h
+@@ -20,5 +20,7 @@ namespace ocs2::legged_robot {
+         nav_msgs::msg::Odometry getOdomMsg();
+         vector3_t position_;
+         vector3_t linear_velocity_;
++        vector3_t vel_ema_ = vector3_t::Zero();   // low-pass state for the base linear velocity
++        bool vel_ema_init_ = false;
+     };
+ }
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/StateEstimateBase.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/StateEstimateBase.h
+index 9c4916c..46c693d 100644
+--- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/StateEstimateBase.h
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/StateEstimateBase.h
+@@ -36,6 +36,14 @@ namespace ocs2::legged_robot
+ 
+         [[nodiscard]] size_t getMode() const { return stanceLeg2ModeNumber(contact_flag_); }
+ 
++        // Supply a gait-scheduled contact flag to use instead of foot-force sensing
++        // (needed on plants without foot-force sensors, e.g. unitree_mujoco).
++        void setExternalContactFlag(const contact_flag_t& flag)
++        {
++            external_contact_flag_ = flag;
++            use_external_contact_ = true;
++        }
++
+     protected:
+         void initPublishers();
+ 
+@@ -49,6 +57,8 @@ namespace ocs2::legged_robot
+         CentroidalModelInfo info_;
+ 
+         contact_flag_t contact_flag_{};
++        contact_flag_t external_contact_flag_{};
++        bool use_external_contact_ = false;
+         double feet_force_threshold_ = 5.0;
+ 
+         vector3_t zyx_offset_ = vector3_t::Zero();
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/interface/LeggedInterface.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/interface/LeggedInterface.h
+index e89443b..893320e 100644
+--- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/interface/LeggedInterface.h
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/interface/LeggedInterface.h
+@@ -97,6 +97,7 @@ namespace ocs2::legged_robot
+ 
+         std::unique_ptr<StateCost> getSelfCollisionConstraint(const PinocchioInterface& pinocchioInterface,
+                                                               const std::string& taskFile,
++                                                              const std::string& urdfFile,
+                                                               const std::string& prefix, bool verbose);
+ 
+         ModelSettings model_settings_;
+diff --git a/controllers/ocs2_quadruped_controller/src/FSM/StateOCS2.cpp b/controllers/ocs2_quadruped_controller/src/FSM/StateOCS2.cpp
+index f60df3c..c3c4afa 100644
+--- a/controllers/ocs2_quadruped_controller/src/FSM/StateOCS2.cpp
++++ b/controllers/ocs2_quadruped_controller/src/FSM/StateOCS2.cpp
+@@ -4,6 +4,9 @@
+ 
+ #include "ocs2_quadruped_controller/FSM/StateOCS2.h"
+ 
++#include <algorithm>
++#include <array>
++#include <cmath>
+ #include <angles/angles.h>
+ #include <ocs2_ros_interfaces/common/RosMsgConversions.h>
+ #include <ocs2_core/misc/LoadData.h>
+@@ -34,16 +37,65 @@ namespace ocs2::legged_robot
+ 
+         // Safety Checker
+         safety_checker_ = std::make_shared<SafetyChecker>(ctrl_component_->legged_interface_->getCentroidalModelInfo());
++
++        // Nominal stance for the stand-up ramp: hip / thigh / calf repeated per leg
++        // (matches the OCS2 defaultJointState so the MPC takes over from a feasible pose).
++        for (int i = 0; i < 4; i++)
++        {
++            stand_target_pos_[i * 3 + 0] = 0.0;    // hip
++            stand_target_pos_[i * 3 + 1] = 0.8;    // thigh (proven stand pose; MPC settles to comHeight after handover)
++            stand_target_pos_[i * 3 + 2] = -1.5;   // calf
++        }
+     }
+ 
+     void StateOCS2::enter()
+     {
+-        ctrl_component_->init();
++        // Begin with a position-PD stand-up ramp (the MPC starts only once standing).
++        standing_up_ = true;
++        stand_percent_ = 0.0;
++        stand_duration_ = std::max(1.0, static_cast<double>(ctrl_interfaces_.frequency_) * 2.0); // ~2 s ramp
++        for (int i = 0; i < 12; i++)
++        {
++            stand_start_pos_[i] = ctrl_interfaces_.joint_position_state_interface_[i].get().get_optional().value();
++            std::ignore = ctrl_interfaces_.joint_position_command_interface_[i].get().set_value(stand_start_pos_[i]);
++            std::ignore = ctrl_interfaces_.joint_velocity_command_interface_[i].get().set_value(0.0);
++            std::ignore = ctrl_interfaces_.joint_torque_command_interface_[i].get().set_value(0.0);
++            std::ignore = ctrl_interfaces_.joint_kp_command_interface_[i].get().set_value(stand_kp_);
++            std::ignore = ctrl_interfaces_.joint_kd_command_interface_[i].get().set_value(stand_kd_);
++        }
++    }
++
++    void StateOCS2::standUpStep()
++    {
++        stand_percent_ += 1.0 / stand_duration_;
++        const double phase = std::tanh(std::min(stand_percent_, 1.0));
++        for (int i = 0; i < 12; i++)
++        {
++            std::ignore = ctrl_interfaces_.joint_position_command_interface_[i].get().set_value(
++                phase * stand_target_pos_[i] + (1.0 - phase) * stand_start_pos_[i]);
++            std::ignore = ctrl_interfaces_.joint_kp_command_interface_[i].get().set_value(stand_kp_);
++            std::ignore = ctrl_interfaces_.joint_kd_command_interface_[i].get().set_value(stand_kd_);
++        }
+     }
+ 
+     void StateOCS2::run(const rclcpp::Time& /**time**/,
+                         const rclcpp::Duration& period)
+     {
++        // Phase 1: position-PD stand-up ramp. The state estimator keeps running (updated in
++        // CtrlComponent::updateState before this), so once standing we start the MPC from a
++        // feasible, correctly-estimated pose.
++        if (standing_up_)
++        {
++            standUpStep();
++            if (stand_percent_ >= 1.8) // ramp done + settle at the top
++            {
++                standing_up_ = false;
++                RCLCPP_INFO(node_->get_logger(), "[OCS2] Stand-up ramp complete, starting MPC.");
++                ctrl_component_->init(); // blocks briefly for the first policy from the standing state
++            }
++            return;
++        }
++
+         if (ctrl_component_->mpc_running_ == false)
+         {
+             return;
+@@ -97,6 +149,11 @@ namespace ocs2::legged_robot
+ 
+     FSMStateName StateOCS2::checkChange()
+     {
++        // During the stand-up ramp there is no MPC solution yet; only honour an e-stop.
++        if (standing_up_)
++        {
++            return ctrl_interfaces_.control_inputs_.command == 1 ? FSMStateName::PASSIVE : FSMStateName::OCS2;
++        }
+         // Safety check, if failed, stop the controller
+         if (!safety_checker_->check(ctrl_component_->observation_, optimized_state_, optimized_input_))
+         {
+diff --git a/controllers/ocs2_quadruped_controller/src/control/CtrlComponent.cpp b/controllers/ocs2_quadruped_controller/src/control/CtrlComponent.cpp
+index 1298b8e..cf64484 100644
+--- a/controllers/ocs2_quadruped_controller/src/control/CtrlComponent.cpp
++++ b/controllers/ocs2_quadruped_controller/src/control/CtrlComponent.cpp
+@@ -2,6 +2,7 @@
+ // Created by biao on 3/15/25.
+ //
+ 
++#include <cstdlib>
+ #include "ocs2_quadruped_controller/control/CtrlComponent.h"
+ 
+ #include <ament_index_cpp/get_package_share_directory.hpp>
+@@ -29,11 +30,13 @@ namespace ocs2::legged_robot
+         node_->declare_parameter("robot_pkg", robot_pkg_);
+         node_->declare_parameter("feet", feet_names_);
+         node_->declare_parameter("enable_perceptive", enable_perceptive_);
++        node_->declare_parameter("contact_from_gait", contact_from_gait_);
+ 
+         robot_pkg_ = node_->get_parameter("robot_pkg").as_string();
+         joint_names_ = node_->get_parameter("joints").as_string_array();
+         feet_names_ = node_->get_parameter("feet").as_string_array();
+         enable_perceptive_ = node_->get_parameter("enable_perceptive").as_bool();
++        contact_from_gait_ = node_->get_parameter("contact_from_gait").as_bool();
+ 
+ 
+         const std::string package_share_directory = ament_index_cpp::get_package_share_directory(robot_pkg_);
+@@ -100,6 +103,16 @@ namespace ocs2::legged_robot
+ 
+     void CtrlComponent::updateState(const rclcpp::Time& time, const rclcpp::Duration& period)
+     {
++        // On plants without foot-force sensors, feed the gait-scheduled contact to the estimator
++        // so its leg-odometry velocity update is gated on the intended stance feet (not on a
++        // never-triggering force threshold, which otherwise drifts the base velocity while moving).
++        if (contact_from_gait_)
++        {
++            const auto contacts =
++                legged_interface_->getSwitchedModelReferenceManagerPtr()->getContactFlags(observation_.time);
++            estimator_->setExternalContactFlag(contacts);
++        }
++
+         // Update State Estimation
+         measured_rbd_state_ = estimator_->update(time, period);
+         observation_.time += period.seconds();
+@@ -116,7 +129,17 @@ namespace ocs2::legged_robot
+             sphereVisualizationPtr_->update(observation_);
+         }
+ 
+-        // Compute target trajectory
++        // Compute target trajectory. During the post-stand-up settle window, hold zero velocity.
++        if (mpc_settle_steps_ > 0)
++        {
++            target_manager_->setHold(true);
++            mpc_settle_steps_--;
++            if (mpc_settle_steps_ == 0)
++            {
++                target_manager_->setHold(false);
++                RCLCPP_INFO(node_->get_logger(), "[OCS2] Settle complete, honoring velocity commands.");
++            }
++        }
+         target_manager_->update(observation_);
+         // Update the current state of the system
+         mpc_mrt_interface_->setCurrentObservation(observation_);
+@@ -141,6 +164,9 @@ namespace ocs2::legged_robot
+             }
+             RCLCPP_INFO(node_->get_logger(), "Initial policy has been received.");
+ 
++            // Settle window: hold zero velocity for ~1.5 s so the MPC stabilizes the standing pose
++            // (handed over from the PD stand-up) before any commanded motion is applied.
++            mpc_settle_steps_ = std::getenv("NO_SETTLE") ? 0 : static_cast<int>(ctrl_interfaces_.frequency_ * 1.5);
+             mpc_running_ = true;
+         }
+     }
+diff --git a/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp b/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp
+index c375e73..980ca49 100644
+--- a/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp
++++ b/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp
+@@ -39,7 +39,12 @@ namespace ocs2::legged_robot
+     void TargetManager::update(SystemObservation& observation)
+     {
+         vector_t cmdGoal = vector_t::Zero(6);
+-        if (buffer_.readFromRT() == nullptr || twist_count <= 0)
++        if (hold_)
++        {
++            // Settle window right after the stand-up hand-off: hold zero velocity so the MPC
++            // stabilizes the standing pose before any commanded motion is applied.
++        }
++        else if (buffer_.readFromRT() == nullptr || twist_count <= 0)
+         {
+             cmdGoal[0] = ctrl_component_.control_inputs_.ly * target_displacement_velocity_;
+             cmdGoal[1] = -ctrl_component_.control_inputs_.lx * target_displacement_velocity_;
+@@ -64,13 +69,34 @@ namespace ocs2::legged_robot
+         const Eigen::Matrix<scalar_t, 3, 1> zyx = currentPose.tail(3);
+         vector_t cmd_vel_rot = getRotationMatrixFromZyxEulerAngles(zyx) * cmdGoal.head(3);
+ 
++        // Heading hold: capture a reference yaw the first time we command motion; while not turning,
++        // steer the target yaw back to it (correcting the random-walk); while turning, follow the
++        // yaw-rate command and re-anchor the reference.
++        if (!heading_ref_set_ && !hold_)
++        {
++            heading_ref_ = currentPose(3);
++            heading_ref_set_ = true;
++        }
++        scalar_t target_yaw = currentPose(3) + cmdGoal(3) * time_to_target_;
++        if (heading_hold_ && heading_ref_set_)
++        {
++            if (std::abs(cmdGoal(3)) < 1e-3)
++            {
++                target_yaw = heading_ref_; // hold: MPC drives yaw back to the reference
++            }
++            else
++            {
++                heading_ref_ = target_yaw;  // turning: re-anchor
++            }
++        }
++
+         const vector_t targetPose = [&]
+         {
+             vector_t target(6);
+             target(0) = currentPose(0) + cmd_vel_rot(0) * time_to_target_;
+             target(1) = currentPose(1) + cmd_vel_rot(1) * time_to_target_;
+             target(2) = command_height_;
+-            target(3) = currentPose(3) + cmdGoal(3) * time_to_target_;
++            target(3) = target_yaw;
+             target(4) = 0;
+             target(5) = 0;
+             return target;
+diff --git a/controllers/ocs2_quadruped_controller/src/estimator/GroundTruth.cpp b/controllers/ocs2_quadruped_controller/src/estimator/GroundTruth.cpp
+index 3b565f8..94b3a5c 100644
+--- a/controllers/ocs2_quadruped_controller/src/estimator/GroundTruth.cpp
++++ b/controllers/ocs2_quadruped_controller/src/estimator/GroundTruth.cpp
+@@ -19,6 +19,10 @@ namespace ocs2::legged_robot
+     {
+         updateJointStates();
+         updateImu();
++        // Update the contact flag (gait-scheduled when contact_from_gait is on, else foot force).
++        // Without this the flag stays all-false, so getMode() reports "flight" (all feet airborne)
++        // to the MPC every cycle — wrong, and destabilizing on harder terrain.
++        updateContact();
+ 
+         position_ = {
+             ctrl_component_.odom_state_interface_[0].get().get_optional().value(),
+@@ -32,6 +36,14 @@ namespace ocs2::legged_robot
+             ctrl_component_.odom_state_interface_[5].get().get_optional().value()
+         };
+ 
++        // Low-pass the base linear velocity. The raw simulator velocity has contact-impact spikes
++        // that make the whole-body QP ill-conditioned (qpOASES "max working set recalculations")
++        // and destabilize the trot on rough terrain; the Kalman filter smooths this implicitly.
++        constexpr scalar_t kVelEmaAlpha = 0.2;
++        if (!vel_ema_init_) { vel_ema_ = linear_velocity_; vel_ema_init_ = true; }
++        else { vel_ema_ = kVelEmaAlpha * linear_velocity_ + (1.0 - kVelEmaAlpha) * vel_ema_; }
++        linear_velocity_ = vel_ema_;
++
+         updateLinear(position_, linear_velocity_);
+ 
+         auto odom = getOdomMsg();
+diff --git a/controllers/ocs2_quadruped_controller/src/estimator/StateEstimateBase.cpp b/controllers/ocs2_quadruped_controller/src/estimator/StateEstimateBase.cpp
+index c64c767..136a771 100644
+--- a/controllers/ocs2_quadruped_controller/src/estimator/StateEstimateBase.cpp
++++ b/controllers/ocs2_quadruped_controller/src/estimator/StateEstimateBase.cpp
+@@ -41,6 +41,14 @@ namespace ocs2::legged_robot
+ 
+     void StateEstimateBase::updateContact()
+     {
++        // Plants without foot-force sensors (e.g. unitree_mujoco) report force==0, which would
++        // leave every foot "in swing" and starve the leg-odometry velocity update -> base drift.
++        // When an external (gait-scheduled) contact flag is supplied, use it instead of the force.
++        if (use_external_contact_)
++        {
++            contact_flag_ = external_contact_flag_;
++            return;
++        }
+         const size_t size = ctrl_component_.foot_force_state_interface_.size();
+         for (int i = 0; i < size; i++)
+         {
+diff --git a/controllers/ocs2_quadruped_controller/src/interface/LeggedInterface.cpp b/controllers/ocs2_quadruped_controller/src/interface/LeggedInterface.cpp
+index 3bc34e7..be35e32 100644
+--- a/controllers/ocs2_quadruped_controller/src/interface/LeggedInterface.cpp
++++ b/controllers/ocs2_quadruped_controller/src/interface/LeggedInterface.cpp
+@@ -160,7 +160,8 @@ namespace ocs2::legged_robot
+         // Self-collision avoidance constraint
+         problem_ptr_->stateSoftConstraintPtr->add("selfCollision",
+                                                   getSelfCollisionConstraint(
+-                                                      *pinocchio_interface_ptr_, task_file, "selfCollision", verbose));
++                                                      *pinocchio_interface_ptr_, task_file, urdf_file,
++                                                      "selfCollision", verbose));
+ 
+         // Setup Problem PreComputation
+         problem_ptr_->preComputationPtr = std::make_unique<LeggedRobotPreComputation>(
+@@ -390,6 +391,7 @@ namespace ocs2::legged_robot
+ 
+     std::unique_ptr<StateCost> LeggedInterface::getSelfCollisionConstraint(const PinocchioInterface& pinocchioInterface,
+                                                                            const std::string& taskFile,
++                                                                           const std::string& urdfFile,
+                                                                            const std::string& prefix,
+                                                                            bool verbose)
+     {
+@@ -412,8 +414,11 @@ namespace ocs2::legged_robot
+         loadData::loadStdVectorOfPair(taskFile, prefix + ".collisionObjectPairs", collisionObjectPairs, verbose);
+         loadData::loadStdVectorOfPair(taskFile, prefix + ".collisionLinkPairs", collisionLinkPairs, verbose);
+ 
++        // The pinocchio interface is built from a modified in-memory URDF model
++        // (extraneous joints fixed), so it carries no URDF XML string; use the
++        // overload that reads the collision geometry from the URDF file directly.
+         geometry_interface_ptr_ = std::make_unique<PinocchioGeometryInterface>(
+-            pinocchioInterface, collisionLinkPairs, collisionObjectPairs);
++            pinocchioInterface, urdfFile, collisionLinkPairs, collisionObjectPairs);
+         if (verbose)
+         {
+             std::cerr << " #### =============================================================================\n";
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootPlacementConstraint.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootPlacementConstraint.cpp
+index 16c7032..a8cc1c8 100644
+--- a/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootPlacementConstraint.cpp
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootPlacementConstraint.cpp
+@@ -40,6 +40,13 @@ namespace ocs2::legged_robot
+     {
+         const auto param = cast<PerceptiveLeggedPrecomputation>(preComp).getFootPlacementConParameters()[
+             contactPointIndex_];
++        // The precomputation only fills params for feet with a valid planar region; if this foot's
++        // params are empty (swing / no region) while the constraint is active, param.a * foot is an
++        // invalid empty-matrix product (SIGSEGV). Return a trivially-satisfied constraint instead.
++        if (param.a.rows() != static_cast<long>(numVertices_))
++        {
++            return vector_t::Ones(numVertices_);
++        }
+         return param.a * endEffectorKinematicsPtr_->getPosition(state).front() + param.b;
+     }
+ 
+@@ -51,6 +58,11 @@ namespace ocs2::legged_robot
+             numVertices_, state.size(), 0);
+         const auto param = cast<PerceptiveLeggedPrecomputation>(preComp).getFootPlacementConParameters()[
+             contactPointIndex_];
++        if (param.a.rows() != static_cast<long>(numVertices_))
++        {
++            approx.f = vector_t::Ones(numVertices_); // satisfied; leaves dfdx = 0
++            return approx;
++        }
+ 
+         const auto positionApprox = endEffectorKinematicsPtr_->getPositionLinearApproximation(state).front();
+         approx.f = param.a * positionApprox.f + param.b;
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp
+index ac847f3..21e1f3a 100644
+--- a/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp
+@@ -98,8 +98,31 @@ namespace ocs2::legged_robot
+                     {
+                         vector3_t footPos = getNominalFoothold(leg, standMiddleTime, initState, targetTrajectories);
+                         auto penaltyFunction = [](const vector3_t& /*projectedPoint*/) { return 0.0; };
++                        // Skip if there is no planar region under this foothold (empty terrain, or the
++                        // foot projects outside every region): the returned regionPtr is null and
++                        // dereferencing it below is a SIGSEGV. Fall back to the previous projection.
++                        if (planarTerrain_.planarRegions.empty())
++                        {
++                            if (i > 0)
++                            {
++                                feetProjections_[leg][i] = feetProjections_[leg][i - 1];
++                                convexPolygons_[leg][i] = convexPolygons_[leg][i - 1];
++                                nominalFootholds_[leg][i] = nominalFootholds_[leg][i - 1];
++                            }
++                            continue;
++                        }
+                         const auto projection = getBestPlanarRegionAtPositionInWorld(
+                             footPos, planarTerrain_.planarRegions, penaltyFunction);
++                        if (projection.regionPtr == nullptr)
++                        {
++                            if (i > 0)
++                            {
++                                feetProjections_[leg][i] = feetProjections_[leg][i - 1];
++                                convexPolygons_[leg][i] = convexPolygons_[leg][i - 1];
++                                nominalFootholds_[leg][i] = nominalFootholds_[leg][i - 1];
++                            }
++                            continue;
++                        }
+                         scalar_t growthFactor = 1.05;
+                         const auto convexRegion = convex_plane_decomposition::growConvexPolygonInsideShape(
+                             projection.regionPtr->boundaryWithInset.boundary, projection.positionInTerrainFrame,
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp
+index a9ee2a2..baaf722 100644
+--- a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp
+@@ -2,6 +2,7 @@
+ // Created by biao on 3/21/25.
+ //
+ 
++#include <cstdlib>
+ #include <ocs2_core/misc/LoadData.h>
+ #include "ocs2_quadruped_controller/perceptive/constraint/FootCollisionConstraint.h"
+ #include "ocs2_quadruped_controller/perceptive/constraint/SphereSdfConstraint.h"
+@@ -14,6 +15,8 @@
+ #include <ocs2_centroidal_model/CentroidalModelPinocchioMapping.h>
+ #include <ocs2_core/soft_constraint/StateSoftConstraint.h>
+ #include <ocs2_pinocchio_interface/PinocchioEndEffectorKinematicsCppAd.h>
++#include <ocs2_pinocchio_interface/urdf.h>
++#include <pinocchio/multibody/joint/joint-free-flyer.hpp>
+ 
+ #include <memory>
+ 
+@@ -60,36 +63,68 @@ namespace ocs2::legged_robot
+             const std::string& footName = modelSettings().contactNames3DoF[i];
+             std::unique_ptr<EndEffectorKinematics<scalar_t>> eeKinematicsPtr = getEeKinematicsPtr({footName}, footName);
+ 
++            // Soft, wide penalties: the ANYmal-tuned stiff barriers over-constrain the smaller Go2
++            // and drag the base into a crouch on flat terrain. Weak mu + wide delta make these
++            // gentle foothold guidance that does not fight the stance.
+             std::unique_ptr<PenaltyBase> placementPenalty(
+-                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-2, 1e-4)));
++                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-3, 1e-3)));
+             std::unique_ptr<PenaltyBase> collisionPenalty(
+-                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-2, 1e-3)));
+-
+-            // For foot placement
+-            std::unique_ptr<FootPlacementConstraint> footPlacementConstraint(
+-                new FootPlacementConstraint(*reference_manager_ptr_, *eeKinematicsPtr, i, numVertices_));
+-            problem_ptr_->stateSoftConstraintPtr->add(
+-                footName + "_footPlacement",
+-                std::make_unique<StateSoftConstraint>(std::move(footPlacementConstraint), std::move(placementPenalty)));
+-
+-            // For foot Collision
+-            std::unique_ptr<FootCollisionConstraint> footCollisionConstraint(
+-                new FootCollisionConstraint(*reference_manager_ptr_, *eeKinematicsPtr, signedDistanceFieldPtr_, i,
+-                                            0.03));
+-            problem_ptr_->stateSoftConstraintPtr->add(
+-                footName + "_footCollision",
+-                std::make_unique<StateSoftConstraint>(std::move(footCollisionConstraint), std::move(collisionPenalty)));
++                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-4, 1e-2)));
++
++            // Foothold-region constraints (FootPlacement on the convex regions + FootCollision on
++            // the terrain SDF) are OFF by default. On the Go2 they over-constrain the plan and drag
++            // the base into a crouch even at very soft penalties -> the constraint VALUE is large
++            // (a structural issue in the polygon/precomputation port, not penalty stiffness). With
++            // them off the perceptive controller stands and trots, still adapting base height/pitch
++            // to the terrain elevation (the main perceptive benefit) via the reference manager.
++            // Set ENABLE_FOOT_PLACEMENT=1 to experiment with the foothold constraints.
++            // Foothold-region constraints (FootPlacement on the convex regions + FootCollision on
++            // the terrain SDF). NOTE: env vars do NOT propagate through ros2 launch to the node, so
++            // these are compile-time bools (toggle here + rebuild). Enabling them does NOT crouch the
++            // Go2 (earlier finding was a stale-sim artifact); the open issue is that the constraint's
++            // activation gate (getFootPlacementFlags) currently never fires, so it is a no-op.
++            // FootPlacement stays OFF (its activation gate never fires -> inert, and it over-constrains).
++            // FootCollision is back ON: it keeps swing feet above the terrain SDF (helps clear steps
++            // when climbing). Its old SIGSEGV was an EMPTY SDF on flat ground (calculateSignedDistanceField
++            // builds no z-slices when the map is flat) dereferenced as data_[-1]; SignedDistanceField now
++            // guards data_.empty() (returns maxDistance_ = "no obstacle"), so it is safe on flat and
++            // active on the steps.
++            const bool enablePlacement = false;
++            const bool enableCollision = true;
++            if (enablePlacement)
++            {
++                std::unique_ptr<FootPlacementConstraint> footPlacementConstraint(
++                    new FootPlacementConstraint(*reference_manager_ptr_, *eeKinematicsPtr, i, numVertices_));
++                problem_ptr_->stateSoftConstraintPtr->add(
++                    footName + "_footPlacement",
++                    std::make_unique<StateSoftConstraint>(std::move(footPlacementConstraint), std::move(placementPenalty)));
++            }
++            if (enableCollision)
++            {
++                std::unique_ptr<FootCollisionConstraint> footCollisionConstraint(
++                    new FootCollisionConstraint(*reference_manager_ptr_, *eeKinematicsPtr, signedDistanceFieldPtr_, i,
++                                                0.03));
++                problem_ptr_->stateSoftConstraintPtr->add(
++                    footName + "_footCollision",
++                    std::make_unique<StateSoftConstraint>(std::move(footCollisionConstraint), std::move(collisionPenalty)));
++            }
+         }
+ 
+         // For collision avoidance
+         scalar_t thighExcess = 0.025;
+         scalar_t calfExcess = 0.02;
+ 
+-        std::vector<std::string> collisionLinks = {"LF_calf", "RF_calf", "LH_calf", "RH_calf"};
++        // Go2 calf link names (upstream had ANYmal LF/RF/LH/RH; the Go2 uses FL/FR/RL/RR).
++        std::vector<std::string> collisionLinks = {"FL_calf", "FR_calf", "RL_calf", "RR_calf"};
+         const std::vector<scalar_t>& maxExcesses = {calfExcess, calfExcess, calfExcess, calfExcess};
+ 
++        // The base pinocchio_interface_ptr_ was built without storing the URDF source, so the
++        // sphere/geometry model cannot be rebuilt from it. Build a dedicated interface from the
++        // URDF file (with a free-flyer root to match the centroidal state) which stores the XML.
++        PinocchioInterface spherePinocchioInterface =
++            getPinocchioInterfaceFromUrdfFile(urdfFile, pinocchio::JointModelFreeFlyer());
+         pinocchioSphereInterfacePtr_ = std::make_shared<PinocchioSphereInterface>(
+-            *pinocchio_interface_ptr_, collisionLinks, maxExcesses, 0.6);
++            spherePinocchioInterface, collisionLinks, maxExcesses, 0.6);
+ 
+         CentroidalModelPinocchioMapping pinocchioMapping(centroidal_model_info_);
+         auto sphereKinematicsPtr = std::make_unique<PinocchioSphereKinematics>(
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp
+index 8e6c520..ed59892 100644
+--- a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedPrecomputation.h"
+ 
++
+ namespace ocs2::legged_robot
+ {
+     PerceptiveLeggedPrecomputation::PerceptiveLeggedPrecomputation(PinocchioInterface pinocchioInterface,
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedReferenceManager.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedReferenceManager.cpp
+index 78a26a0..f56f04f 100644
+--- a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedReferenceManager.cpp
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedReferenceManager.cpp
+@@ -34,6 +34,20 @@ namespace ocs2::legged_robot
+         const auto timeHorizon = finalTime - initTime;
+         modeSchedule = getGaitSchedule()->getModeSchedule(initTime - timeHorizon, finalTime + timeHorizon);
+ 
++        // Guard against terrain not yet received (startup race) or a degenerate map:
++        // without a valid "smooth_planar" layer the atPosition() calls below dereference
++        // uninitialised grid_map memory (SIGSEGV). Until the terrain flows, fall back to the
++        // nominal (flat, comHeight) references and skip the terrain-based footstep update.
++        const auto& mapCheck = convexRegionSelectorPtr_->getPlanarTerrainPtr()->gridMap;
++        const bool terrainReady = mapCheck.getSize()(0) > 0 && mapCheck.getSize()(1) > 0 &&
++            mapCheck.exists("smooth_planar");
++        if (!terrainReady)
++        {
++            SwitchedModelReferenceManager::modifyReferences(initTime, finalTime, initState,
++                                                            targetTrajectories, modeSchedule);
++            return;
++        }
++
+         TargetTrajectories newTargetTrajectories;
+         int nodeNum = 11;
+         for (size_t i = 0; i < nodeNum; ++i)
+@@ -47,6 +61,23 @@ namespace ocs2::legged_robot
+ 
+             // Base Orientation
+             scalar_t step = 0.3;
++            // grid_map::atPosition throws std::out_of_range if the query point leaves the (finite)
++            // map — which happens as the robot walks past the map edge and would kill the MPC
++            // thread. If this node's base pose (or its +-step neighbours) is outside the map, keep
++            // the nominal (flat, comHeight) reference for this node instead of sampling the terrain.
++            const grid_map::Position pos2d(pos(0), pos(1));
++            if (!map.isInside(pos2d) ||
++                !map.isInside(pos2d + grid_map::Position(step, 0)) ||
++                !map.isInside(pos2d + grid_map::Position(-step, 0)) ||
++                !map.isInside(pos2d + grid_map::Position(0, step)) ||
++                !map.isInside(pos2d + grid_map::Position(0, -step)))
++            {
++                centroidal_model::getBasePose(state, info_)(2) = comHeight_;
++                newTargetTrajectories.timeTrajectory.push_back(time);
++                newTargetTrajectories.stateTrajectory.push_back(state);
++                newTargetTrajectories.inputTrajectory.push_back(input);
++                continue;
++            }
+             grid_map::Vector3 normalVector;
+             normalVector(0) = (map.atPosition("smooth_planar", pos + grid_map::Position(-step, 0)) -
+                     map.atPosition("smooth_planar", pos + grid_map::Position(step, 0))) /
+diff --git a/descriptions/unitree/go2_description/config/ocs2/task.info b/descriptions/unitree/go2_description/config/ocs2/task.info
+index 6389206..4745aee 100644
+--- a/descriptions/unitree/go2_description/config/ocs2/task.info
++++ b/descriptions/unitree/go2_description/config/ocs2/task.info
+@@ -19,7 +19,7 @@ swing_trajectory_config
+ {
+   liftOffVelocity               0.05
+   touchDownVelocity            -0.1
+-  swingHeight                   0.08
++  swingHeight                   0.15
+   swingTimeScale                0.15
+ }
+ 
+diff --git a/descriptions/unitree/go2_description/config/robot_control.yaml b/descriptions/unitree/go2_description/config/robot_control.yaml
+index d94b404..84a4026 100644
+--- a/descriptions/unitree/go2_description/config/robot_control.yaml
++++ b/descriptions/unitree/go2_description/config/robot_control.yaml
+@@ -91,6 +91,7 @@ ocs2_quadruped_controller:
+   ros__parameters:
+     update_rate: 500  # Hz
+     robot_pkg: "go2_description"
++    contact_from_gait: true   # SIM ONLY: unitree_mujoco has no foot-force sensors; gate leg-odometry on the gait schedule. Set false on real hardware.
+     feet_force_threshold: 20.0
+ #    default_kd: 3.5
+     joints:
+diff --git a/hardwares/hardware_unitree_sdk2/CMakeLists.txt b/hardwares/hardware_unitree_sdk2/CMakeLists.txt
+index d203164..66ebd0d 100644
+--- a/hardwares/hardware_unitree_sdk2/CMakeLists.txt
++++ b/hardwares/hardware_unitree_sdk2/CMakeLists.txt
+@@ -40,6 +40,10 @@ target_include_directories(${PROJECT_NAME} PUBLIC
+         PRIVATE src
+ )
+ target_link_libraries(${PROJECT_NAME} unitree_sdk2)
++# unitree_sdk2 links libddsc/libddscxx from its install prefix, which is not on
++# the default loader path; bake it into the rpath so no LD_LIBRARY_PATH is needed.
++set_target_properties(${PROJECT_NAME} PROPERTIES
++        INSTALL_RPATH "/opt/unitree_robotics/lib")
+ ament_target_dependencies(
+         ${PROJECT_NAME}
+         ${THIS_PACKAGE_INCLUDE_DEPENDS}

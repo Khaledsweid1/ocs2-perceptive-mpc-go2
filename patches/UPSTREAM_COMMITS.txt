@@ -1,0 +1,6 @@
+# Upstream base commits the patches in this directory apply against.
+# (git -C <repo> checkout <hash>  then  git apply ../patches/<repo>.patch)
+
+quadruped_ros2_control  5434c5810d1a7fe223bcfd04550e9d3bfdd4b458  https://github.com/legubiao/quadruped_ros2_control
+ocs2_ros2               b6a7314a58b108628c3c8e3d18c65307a4cddae6  https://github.com/legubiao/ocs2_ros2
+grid_map                d9614992e36c66d3fe67d9125ca105a0a47676fe  https://github.com/ANYbotics/grid_map.git

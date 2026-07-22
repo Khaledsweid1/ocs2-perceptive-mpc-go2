@@ -1,0 +1,13 @@
+grid_map/COLCON_IGNORE
+grid_map_core/COLCON_IGNORE
+grid_map_costmap_2d/COLCON_IGNORE
+grid_map_cv/COLCON_IGNORE
+grid_map_demos/COLCON_IGNORE
+grid_map_filters/COLCON_IGNORE
+grid_map_loader/COLCON_IGNORE
+grid_map_octomap/COLCON_IGNORE
+grid_map_pcl/COLCON_IGNORE
+grid_map_ros/COLCON_IGNORE
+grid_map_rviz_plugin/COLCON_IGNORE
+grid_map_visualization/COLCON_IGNORE
+tools/COLCON_IGNORE

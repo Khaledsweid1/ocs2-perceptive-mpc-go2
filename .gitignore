@@ -1,0 +1,16 @@
+# build / install artifacts (this repo ships patches + tooling, not a built ws)
+build/
+install/
+log/
+__pycache__/
+*.pyc
+*.log
+
+# transient capture data
+/tmp/perception_capture.npz
+docs/figures/*.xwd
+
+# editor
+.vscode/
+.idea/
+*.swp

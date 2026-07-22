@@ -1,0 +1,37 @@
+diff --git a/grid_map_sdf/src/SignedDistanceField.cpp b/grid_map_sdf/src/SignedDistanceField.cpp
+index 10d7992..f51562a 100644
+--- a/grid_map_sdf/src/SignedDistanceField.cpp
++++ b/grid_map_sdf/src/SignedDistanceField.cpp
+@@ -120,6 +120,11 @@ grid_map::Matrix SignedDistanceField::getPlanarSignedDistanceField(
+ 
+ double SignedDistanceField::getDistanceAt(const Position3 & position) const
+ {
++  // Guard: an empty/uncomputed field makes the min(k, data_.size()-1) clamp below evaluate to
++  // -1 -> data_[-1] out-of-bounds SIGSEGV. Report "far from any obstacle" until the field is built.
++  if (data_.empty()) {
++    return maxDistance_;
++  }
+   double xCenter = size_.x() / 2.0;
+   double yCenter = size_.y() / 2.0;
+   int i = std::round(xCenter - (position.x() - position_.x()) / resolution_);
+@@ -136,6 +141,9 @@ double SignedDistanceField::getDistanceAt(const Position3 & position) const
+ 
+ double SignedDistanceField::getInterpolatedDistanceAt(const Position3 & position) const
+ {
++  if (data_.empty()) {
++    return maxDistance_;
++  }
+   double xCenter = size_.x() / 2.0;
+   double yCenter = size_.y() / 2.0;
+   int i = std::round(xCenter - (position.x() - position_.x()) / resolution_);
+@@ -157,6 +165,10 @@ double SignedDistanceField::getInterpolatedDistanceAt(const Position3 & position
+ 
+ Vector3 SignedDistanceField::getDistanceGradientAt(const Position3 & position) const
+ {
++  // Needs 3 z-slices (data_[k-1..k+1]); a too-small/empty field would index out of bounds.
++  if (data_.size() < 3) {
++    return Vector3::Zero();
++  }
+   double xCenter = size_.x() / 2.0;
+   double yCenter = size_.y() / 2.0;
+   int i = std::round(xCenter - (position.x() - position_.x()) / resolution_);

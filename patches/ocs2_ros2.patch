@@ -1,0 +1,18 @@
+diff --git a/robotics/ocs2_pinocchio/ocs2_pinocchio_interface/include/ocs2_pinocchio_interface/collision_compat.h b/robotics/ocs2_pinocchio/ocs2_pinocchio_interface/include/ocs2_pinocchio_interface/collision_compat.h
+index 7c7d418..90cf3a4 100644
+--- a/robotics/ocs2_pinocchio/ocs2_pinocchio_interface/include/ocs2_pinocchio_interface/collision_compat.h
++++ b/robotics/ocs2_pinocchio/ocs2_pinocchio_interface/include/ocs2_pinocchio_interface/collision_compat.h
+@@ -22,8 +22,12 @@ visible), the __has_include probe picks whichever upstream is available.
+ 
+ #include <pinocchio/fwd.hpp>
+ 
++// NOTE: PINOCCHIO_WITH_HPP_FCL cannot be trusted as the discriminator — the
++// ros-jazzy-pinocchio 4.x package still exports it for backward compatibility
++// while actually linking coal. Pinocchio >= 3 always uses coal, so gate on the
++// version macro (available via <pinocchio/config.hpp>, pulled in by fwd.hpp).
+ #if defined(PINOCCHIO_WITH_COAL) || \
+-    (__has_include(<coal/collision_object.h>) && !__has_include(<hpp/fcl/collision_object.h>))
++    (PINOCCHIO_VERSION_AT_LEAST(3, 0, 0) && __has_include(<coal/collision_object.h>))
+ 
+ #include <coal/collision_data.h>
+ #include <coal/collision_object.h>

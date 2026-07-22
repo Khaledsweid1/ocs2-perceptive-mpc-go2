@@ -1,0 +1,63 @@
+cff-version: 1.2.0
+title: "OCS2 Perceptive Nonlinear-MPC for the Unitree Go2 (bring-up patches + tooling)"
+message: >-
+  This repository builds on the works listed under `references`. If you use it,
+  please cite the underlying Nonlinear MPC method (Grandia et al., 2023) and the
+  OCS2 toolbox, in addition to this repository.
+type: software
+authors:
+  - given-names: Khaled
+    family-names: Al Sweid
+    email: kna23@mail.aub.edu
+    affiliation: American University of Beirut
+repository-code: "https://github.com/Khaledsweid1/ocs2-perceptive-mpc-go2"
+license: Apache-2.0
+keywords:
+  - quadruped
+  - perceptive locomotion
+  - nonlinear model predictive control
+  - OCS2
+  - Unitree Go2
+  - ROS 2
+references:
+  - type: article
+    title: "Perceptive Locomotion Through Nonlinear Model-Predictive Control"
+    authors:
+      - family-names: Grandia
+        given-names: Ruben
+      - family-names: Jenelten
+        given-names: Fabian
+      - family-names: Yang
+        given-names: Shaohui
+      - family-names: Farshidian
+        given-names: Farbod
+      - family-names: Hutter
+        given-names: Marco
+    journal: "IEEE Transactions on Robotics"
+    year: 2023
+    volume: 39
+    issue: 5
+    start: 3402
+    end: 3421
+    doi: 10.1109/TRO.2023.3275384
+  - type: software
+    title: "OCS2: An Open-Source Library for Optimal Control of Switched Systems"
+    authors:
+      - family-names: Farshidian
+        given-names: Farbod
+      - name: "et al."
+    repository-code: "https://github.com/leggedrobotics/ocs2"
+  - type: article
+    title: "A Universal Grid Map Library: Implementation and Use Case for Rough Terrain Navigation"
+    authors:
+      - family-names: Fankhauser
+        given-names: Péter
+      - family-names: Hutter
+        given-names: Marco
+    year: 2016
+    publisher: Springer
+  - type: software
+    title: "quadruped_ros2_control"
+    authors:
+      - name: "legubiao (Biao Ge) and contributors"
+    repository-code: "https://github.com/legubiao/quadruped_ros2_control"
