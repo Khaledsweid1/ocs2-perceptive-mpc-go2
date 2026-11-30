@@ -39,8 +39,27 @@ def launch_setup(context, *args, **kwargs):
     cm_env = {"ENABLE_FP_ONLY": "1", "FP_DEBUG": "1"} if fp == "1" else (
              {"ENABLE_FC_ONLY": "1", "FP_DEBUG": "1"} if fp == "fc" else (
              {"ENABLE_FOOT_PLACEMENT": "1", "FP_DEBUG": "1"} if fp == "both" else {}))
+    # OCS2_GDB=1 runs the controller under gdb and prints a full backtrace of the
+    # faulting thread. The in-process crash handler only ever flushed frames #3-#9,
+    # which is not enough to localise the foot-placement fault.
+    _gdb = os.environ.get("OCS2_GDB", "0") == "1"
+    # Foothold inset [m], forwarded as an env var because .info/param plumbing for it
+    # does not exist. ETH's own terrainMargin is 0.0; 0.04 on a 15 cm stair tread leaves
+    # only a 7 cm usable strip, so this needs to be sweepable without a rebuild.
+    cm_env = dict(cm_env)
+    cm_env["OCS2_FOOTHOLD_MARGIN"] = context.launch_configurations.get("inset", "0.04")
+    # foot-position tracking weight; inherited from the calling shell so it can be swept
+    # Forward every OCS2_* knob, not just the foot-tracking pair. OCS2_LATERAL_HOLD was
+    # added to TargetManager on 2026-11-24 but never forwarded here, so an A/B against it
+    # would have run BOTH arms at the default (ON) and "proved" it does nothing. This
+    # project has lost time to a launch arg not reaching a node twice already.
+    for _k in ("OCS2_FOOT_TRACK_MU", "OCS2_FOOT_TRACK_WZ", "OCS2_LATERAL_HOLD", "OCS2_LATERAL_RATE",
+               "OCS2_FOOT_PLACEMENT", "OCS2_FOOT_COLLISION", "OCS2_BODY_SDF"):
+        if os.environ.get(_k) is not None:
+            cm_env[_k] = os.environ[_k]
     cm = Node(package="controller_manager", executable="ros2_control_node",
               parameters=[PERC_YAML], additional_env=cm_env,
+              prefix=("gdb -batch -ex run -ex 'thread apply all bt 25' --args" if _gdb else ""),
               remappings=[("~/robot_description", "/robot_description")], output="both")
     # Pin the control loop to dedicated cores (0-7) so RViz/elevation/convex load can never starve
     # it (that starvation, from accumulated background load, caused the deterministic falls). A launch
@@ -99,5 +118,6 @@ def generate_launch_description():
                               description="show RViz with the elevation height map + robot"),
         DeclareLaunchArgument("fp", default_value="0",
                               description="foothold constraints: 0=off, 1=placement, fc=collision, both"),
+        DeclareLaunchArgument("inset", default_value="0.04"),
         OpaqueFunction(function=launch_setup),
     ])

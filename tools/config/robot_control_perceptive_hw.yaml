@@ -1,0 +1,255 @@
+# Controller Manager configuration
+controller_manager:
+  ros__parameters:
+    update_rate: 1000  # Hz
+
+    # Define the available controllers
+    joint_state_broadcaster:
+      type: joint_state_broadcaster/JointStateBroadcaster
+
+    imu_sensor_broadcaster:
+      type: imu_sensor_broadcaster/IMUSensorBroadcaster
+
+    unitree_guide_controller:
+      type: unitree_guide_controller/UnitreeGuideController
+
+    ocs2_quadruped_controller:
+      type: ocs2_quadruped_controller/Ocs2QuadrupedController
+
+    rl_quadruped_controller:
+      type: rl_quadruped_controller/LeggedGymController
+
+imu_sensor_broadcaster:
+  ros__parameters:
+    sensor_name: "imu_sensor"
+    frame_id: "imu_link"
+
+unitree_guide_controller:
+  ros__parameters:
+    update_rate: 200  # Hz
+    down_pos:
+      - -0.01
+      - 1.27
+      - -2.8
+      - 0.01
+      - 1.27
+      - -2.8
+      - -0.3
+      - 1.31
+      - -2.8
+      - 0.3
+      - 1.31
+      - -2.8
+    joints:
+      - FR_hip_joint
+      - FR_thigh_joint
+      - FR_calf_joint
+      - FL_hip_joint
+      - FL_thigh_joint
+      - FL_calf_joint
+      - RR_hip_joint
+      - RR_thigh_joint
+      - RR_calf_joint
+      - RL_hip_joint
+      - RL_thigh_joint
+      - RL_calf_joint
+
+    command_interfaces:
+      - effort
+      - position
+      - velocity
+      - kp
+      - kd
+
+    state_interfaces:
+      - effort
+      - position
+      - velocity
+
+    feet_names:
+      - FR_foot
+      - FL_foot
+      - RR_foot
+      - RL_foot
+
+    imu_name: "imu_sensor"
+    base_name: "base"
+
+    imu_interfaces:
+      - orientation.w
+      - orientation.x
+      - orientation.y
+      - orientation.z
+      - angular_velocity.x
+      - angular_velocity.y
+      - angular_velocity.z
+      - linear_acceleration.x
+      - linear_acceleration.y
+      - linear_acceleration.z
+
+ocs2_quadruped_controller:
+  ros__parameters:
+    update_rate: 500  # Hz
+    robot_pkg: "go2_description"
+    enable_perceptive: true
+    # GROUND-TRUTH state (2026-07-16): the gait-contact linear_kalman drifts (~1.5 m in y over a
+    # few metres), so the elevation map — centred at the estimator's odom position — samples the
+    # terrain at the wrong place (map not under the robot). With the PD stand-up handling the
+    # initial rise, ground_truth (= true base pose from the sim odometer, the honest mocap analog)
+    # gives a drift-free frame so the height map lands under the robot and the base adaptation is
+    # correct. On the real robot this is the mocap/estimator that publishes the base pose.
+    # HARDWARE: "ground_truth" reads the ros2_control "odometer" sensor, which
+    # HardwareUnitree fills from rt/sportmodestate. In LOW-LEVEL control mode (required
+    # to command motors) sportmodestate is not published, so high_states_ stays at its
+    # init value of all zeros and the estimator hands the MPC base pose (0,0,0).
+    # MEASURED 2026-11-17 on the real Go2: /odom read z=0.000 xy=(0.00,0.00) tilt=40.6
+    # constant, and the robot could not stand. Anything other than "ground_truth" or
+    # "linear_kalman" selects FromOdomTopic (CtrlComponent.cpp:95), which takes the base
+    # pose from /odom -- fed here by OptiTrack via mocap_odom_node + odom_to_map.
+    estimator_type: "from_odom_topic"
+    odom_name: "odometer"
+    odom_interfaces: [position.x, position.y, position.z, velocity.x, velocity.y, velocity.z]
+    contact_from_gait: true   # (harmless with ground_truth; used by linear_kalman fallback)
+    feet_force_threshold: 20.0
+#    default_kd: 3.5
+    joints:
+      - FL_hip_joint
+      - FL_thigh_joint
+      - FL_calf_joint
+      - FR_hip_joint
+      - FR_thigh_joint
+      - FR_calf_joint
+      - RL_hip_joint
+      - RL_thigh_joint
+      - RL_calf_joint
+      - RR_hip_joint
+      - RR_thigh_joint
+      - RR_calf_joint
+
+    command_interfaces:
+      - effort
+      - position
+      - velocity
+      - kp
+      - kd
+
+    state_interfaces:
+      - effort
+      - position
+      - velocity
+
+    feet:
+      - FL_foot
+      - FR_foot
+      - RL_foot
+      - RR_foot
+
+    imu_name: "imu_sensor"
+    base_name: "base"
+
+    imu_interfaces:
+      - orientation.w
+      - orientation.x
+      - orientation.y
+      - orientation.z
+      - angular_velocity.x
+      - angular_velocity.y
+      - angular_velocity.z
+      - linear_acceleration.x
+      - linear_acceleration.y
+      - linear_acceleration.z
+
+    foot_force_name: "foot_force"
+    foot_force_interfaces:
+      - FL
+      - RL
+      - FR
+      - RR
+
+rl_quadruped_controller:
+  ros__parameters:
+    update_rate: 200  # Hz
+    robot_pkg: "go2_description"
+#    use_rl_thread: false
+    model_folder: "himloco"
+    joints:
+      - FL_hip_joint
+      - FL_thigh_joint
+      - FL_calf_joint
+      - FR_hip_joint
+      - FR_thigh_joint
+      - FR_calf_joint
+      - RL_hip_joint
+      - RL_thigh_joint
+      - RL_calf_joint
+      - RR_hip_joint
+      - RR_thigh_joint
+      - RR_calf_joint
+
+    stand_pos:
+      - 0.1000
+      - 0.8000
+      - -1.5000
+      - -0.1000
+      - 0.8000
+      - -1.5000
+      - 0.1000
+      - 0.8000
+      - -1.5000
+      - -0.1000
+      - 0.8000
+      - -1.5000
+
+    down_pos:
+      - 0.01
+      - 1.27
+      - -2.8
+      - -0.01
+      - 1.27
+      - -2.8
+      - 0.3
+      - 1.31
+      - -2.8
+      - -0.3
+      - 1.31
+      - -2.8
+
+    command_interfaces:
+      - effort
+      - position
+      - velocity
+      - kp
+      - kd
+
+    state_interfaces:
+      - effort
+      - position
+      - velocity
+
+    feet_names:
+      - FL_foot
+      - FR_foot
+      - RL_foot
+      - RR_foot
+
+    foot_force_name: "foot_force"
+    foot_force_interfaces:
+      - FL
+      - FR
+      - RL
+      - RR
+
+    imu_name: "imu_sensor"
+    base_name: "base"
+
+    imu_interfaces:
+      - orientation.w
+      - orientation.x
+      - orientation.y
+      - orientation.z
+      - angular_velocity.x
+      - angular_velocity.y
+      - angular_velocity.z
+      - linear_acceleration.x
+      - linear_acceleration.y
+      - linear_acceleration.z

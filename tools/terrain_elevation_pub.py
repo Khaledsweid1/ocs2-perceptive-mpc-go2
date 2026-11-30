@@ -40,14 +40,28 @@ class ElevationPub(Node):
         self._mj = None
         if self.scene:
             self._setup_mujoco(self.scene)
+        # Publisher QoS (unchanged): the convex node expects a RELIABLE grid_map.
         qos = QoSProfile(depth=1); qos.reliability = ReliabilityPolicy.RELIABLE
-        self.sub = self.create_subscription(Odometry, "/odom", self._odom_cb,
-                                            QoSProfile(depth=10))
+        # --odom-topic / --odom-besteffort (added 2026-11-17 for the REAL robot).
+        # Defaults reproduce the previous behaviour exactly (/odom, RELIABLE), so the
+        # simulation path is unchanged. On hardware the cage mocap chain publishes
+        # /odom BEST_EFFORT, which is INCOMPATIBLE with a RELIABLE subscription --
+        # rclpy logs "No messages will be received from it" and the map silently never
+        # centres on the robot. The pose also has to be rotated tracker->map first
+        # (odom_to_map.py), hence the configurable topic.
+        odom_topic = next((a.split("=", 1)[1] for a in sys.argv
+                           if a.startswith("--odom-topic=")), "/odom")
+        sub_qos = QoSProfile(depth=10)
+        if "--odom-besteffort" in sys.argv:
+            sub_qos.reliability = ReliabilityPolicy.BEST_EFFORT
+        self.sub = self.create_subscription(Odometry, odom_topic, self._odom_cb, sub_qos)
         self.pub = self.create_publisher(GridMap, "/elevation_mapping/elevation_map_raw", qos)
         self.timer = self.create_timer(0.2, self._tick)   # 5 Hz
         self.get_logger().info(
             f"elevation source: {'MuJoCo scene '+self.scene if self.scene else 'FLAT'} "
-            f"| {self.size}x{self.size} m @ {self.res} m ({self.n}x{self.n}) frame=odom")
+            f"| {self.size}x{self.size} m @ {self.res} m ({self.n}x{self.n}) frame=odom "
+            f"| odom_topic={odom_topic} "
+            f"{'BEST_EFFORT' if '--odom-besteffort' in sys.argv else 'RELIABLE'}")
 
     def _setup_mujoco(self, xml):
         import site  # launch subprocess strips user site-packages; add it back for `mujoco`

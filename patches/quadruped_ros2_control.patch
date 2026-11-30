@@ -1,5 +1,5 @@
 diff --git a/controllers/ocs2_quadruped_controller/CMakeLists.txt b/controllers/ocs2_quadruped_controller/CMakeLists.txt
-index 39c656b..c52d206 100644
+index 39c656b..a22cea9 100644
 --- a/controllers/ocs2_quadruped_controller/CMakeLists.txt
 +++ b/controllers/ocs2_quadruped_controller/CMakeLists.txt
 @@ -33,6 +33,9 @@ find_package(ament_cmake REQUIRED)
@@ -12,7 +12,15 @@ index 39c656b..c52d206 100644
  
  add_library(${PROJECT_NAME} SHARED
          src/Ocs2QuadrupedController.cpp
-@@ -77,6 +80,7 @@ add_library(${PROJECT_NAME} SHARED
+@@ -65,6 +68,7 @@ add_library(${PROJECT_NAME} SHARED
+ 
+         src/perceptive/constraint/FootCollisionConstraint.cpp
+         src/perceptive/constraint/FootPlacementConstraint.cpp
++        src/perceptive/constraint/FootTrackingConstraint.cpp
+         src/perceptive/constraint/SphereSdfConstraint.cpp
+         src/perceptive/interface/ConvexRegionSelector.cpp
+         src/perceptive/interface/PerceptiveLeggedInterface.cpp
+@@ -77,6 +81,7 @@ add_library(${PROJECT_NAME} SHARED
  target_include_directories(${PROJECT_NAME}
          PUBLIC
          ${qpOASES_INCLUDE_DIR}
@@ -57,10 +65,19 @@ index 2cec804..0149c04 100644
          std::unique_ptr<StateEstimateBase> estimator_;
          std::unique_ptr<CentroidalModelRbdConversions> rbd_conversions_;
 diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h
-index c6956b8..fe4f129 100644
+index c6956b8..c1fd343 100644
 --- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h
 +++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h
-@@ -28,6 +28,10 @@ namespace ocs2::legged_robot
+@@ -6,6 +6,8 @@
+ #define TARGETMANAGER_H
+ 
+ 
++#include <cstdlib>
++#include <string>
+ #include <memory>
+ #include <controller_common/CtrlInterfaces.h>
+ #include <ocs2_mpc/SystemObservation.h>
+@@ -28,6 +30,10 @@ namespace ocs2::legged_robot
  
          void update(SystemObservation& observation);
  
@@ -71,7 +88,7 @@ index c6956b8..fe4f129 100644
      private:
          TargetTrajectories targetPoseToTargetTrajectories(const vector_t& targetPose,
                                                            const SystemObservation& observation,
-@@ -58,6 +62,14 @@ namespace ocs2::legged_robot
+@@ -58,6 +64,38 @@ namespace ocs2::legged_robot
          rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr twist_sub_;
          realtime_tools::RealtimeBuffer<geometry_msgs::msg::Twist> buffer_;
          int twist_count = 0;
@@ -83,9 +100,121 @@ index c6956b8..fe4f129 100644
 +        bool heading_hold_ = true;
 +        bool heading_ref_set_ = false;
 +        scalar_t heading_ref_ = 0.0;
++
++        // lateral POSITION hold -- see the long note in TargetManager.cpp::update
++        // DEFAULT OFF, deliberately. This was written on 2026-11-24 defaulting ON and was
++        // never measured, and it was never forwarded by the launch file either, so no run
++        // before 2026-11-30 can be attributed to it. When finally measured it was WORSE than
++        // the external lateral PD it was meant to replace (ymax 0.517-1.293 vs 0.378-0.888,
++        // 0/3 climbs vs 1/3), and WORST OF ALL when left on alongside the documented
++        // recipe's external PD (ymax 1.461): the PD commands a small lateral velocity every
++        // cycle, this hold reads any nonzero lateral command as a deliberate strafe and
++        // re-anchors its reference to the already-drifted position, so it never holds and
++        // the two mechanisms fight. Defaulting ON therefore silently degraded the one
++        // recipe that is known to traverse. Opt in with OCS2_LATERAL_HOLD=1 AND turn the
++        // external PD off (drive_ocs2.py --lathold=0 --latkd=0).
++        bool lateral_hold_ = [] {
++            const char* e = std::getenv("OCS2_LATERAL_HOLD");
++            return (e && std::string(e) == "1");
++        }();
++        bool lateral_ref_set_ = false;
++        scalar_t lateral_ref_ = 0.0;
++        // max lateral closing speed toward lateral_ref_ [m/s]; 0 = unbounded (measured worse)
++        scalar_t lateral_rate_ = [] {
++            const char* e = std::getenv("OCS2_LATERAL_RATE");
++            return e ? std::atof(e) : 0.15;
++        }();
  
          vector_t default_joint_state_{};
          scalar_t command_height_{};
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h.bak_latpos b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h.bak_latpos
+new file mode 100644
+index 0000000..fe4f129
+--- /dev/null
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/control/TargetManager.h.bak_latpos
+@@ -0,0 +1,82 @@
++//
++// Created by tlab-uav on 24-9-30.
++//
++
++#ifndef TARGETMANAGER_H
++#define TARGETMANAGER_H
++
++
++#include <memory>
++#include <controller_common/CtrlInterfaces.h>
++#include <ocs2_mpc/SystemObservation.h>
++#include <ocs2_oc/synchronized_module/ReferenceManagerInterface.h>
++#include <geometry_msgs/msg/twist.hpp>
++#include <realtime_tools/realtime_buffer.hpp>
++
++namespace ocs2::legged_robot
++{
++    class TargetManager
++    {
++    public:
++        TargetManager(CtrlInterfaces& ctrl_component,
++                      rclcpp_lifecycle::LifecycleNode::SharedPtr  node,
++                      const std::shared_ptr<ReferenceManagerInterface>& referenceManagerPtr,
++                      const std::string& task_file,
++                      const std::string& reference_file);
++
++        ~TargetManager() = default;
++
++        void update(SystemObservation& observation);
++
++        // While held, the velocity command is forced to zero (the MPC stabilizes a standing pose
++        // at the nominal height). Used for a settle window right after the stand-up hand-off.
++        void setHold(bool hold) { hold_ = hold; }
++
++    private:
++        TargetTrajectories targetPoseToTargetTrajectories(const vector_t& targetPose,
++                                                          const SystemObservation& observation,
++                                                          const scalar_t& targetReachingTime)
++        {
++            // desired time trajectory
++            const scalar_array_t timeTrajectory{observation.time, targetReachingTime};
++
++            // desired state trajectory
++            vector_t currentPose = observation.state.segment<6>(6);
++            currentPose(2) = command_height_;
++            currentPose(4) = 0;
++            currentPose(5) = 0;
++            vector_array_t stateTrajectory(2, vector_t::Zero(observation.state.size()));
++            stateTrajectory[0] << vector_t::Zero(6), currentPose, default_joint_state_;
++            stateTrajectory[1] << vector_t::Zero(6), targetPose, default_joint_state_;
++
++            // desired input trajectory (just right dimensions, they are not used)
++            const vector_array_t inputTrajectory(2, vector_t::Zero(observation.input.size()));
++
++            return {timeTrajectory, stateTrajectory, inputTrajectory};
++        }
++
++        CtrlInterfaces& ctrl_component_;
++        std::shared_ptr<ReferenceManagerInterface> referenceManagerPtr_;
++
++        rclcpp_lifecycle::LifecycleNode::SharedPtr node_;
++        rclcpp::Subscription<geometry_msgs::msg::Twist>::SharedPtr twist_sub_;
++        realtime_tools::RealtimeBuffer<geometry_msgs::msg::Twist> buffer_;
++        int twist_count = 0;
++        bool hold_ = false;
++
++        // Heading hold: velocity commands carry no yaw reference, so the base yaw random-walks and
++        // the robot curves off course. When there is no explicit yaw command, drive the yaw back to
++        // a held reference (updated while actively turning).
++        bool heading_hold_ = true;
++        bool heading_ref_set_ = false;
++        scalar_t heading_ref_ = 0.0;
++
++        vector_t default_joint_state_{};
++        scalar_t command_height_{};
++        scalar_t time_to_target_{};
++        scalar_t target_displacement_velocity_{};
++        scalar_t target_rotation_velocity_{};
++    };
++}
++
++#endif //TARGETMANAGER_H
 diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/GroundTruth.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/GroundTruth.h
 index 1f2456c..0dd0a0c 100644
 --- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/estimator/GroundTruth.h
@@ -138,6 +267,110 @@ index e89443b..893320e 100644
                                                                const std::string& prefix, bool verbose);
  
          ModelSettings model_settings_;
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/constraint/FootPlacementConstraint.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/constraint/FootPlacementConstraint.h
+index e647c45..b66879f 100644
+--- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/constraint/FootPlacementConstraint.h
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/constraint/FootPlacementConstraint.h
+@@ -10,6 +10,7 @@
+ 
+ namespace ocs2::legged_robot
+ {
++    scalar_t footholdMarginUsed();
+     class FootPlacementConstraint final : public StateConstraint
+     {
+     public:
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/constraint/FootTrackingConstraint.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/constraint/FootTrackingConstraint.h
+new file mode 100644
+index 0000000..37d2187
+--- /dev/null
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/constraint/FootTrackingConstraint.h
+@@ -0,0 +1,68 @@
++//
++// FootTrackingConstraint — track the PROJECTED foothold, not just stay inside its region.
++//
++// WHY THIS EXISTS (measured 2026-11-18)
++//   `ocs2_legged_robot` has no foot-position tracking cost: its R matrix penalises contact
++//   forces and foot VELOCITY only. The planned foothold therefore entered the optimisation
++//   solely through FootPlacementConstraint — a soft "stay inside this polygon" penalty,
++//   never a "put the foot HERE" target. Diagnosed on the cage staircase (8 cm rise /
++//   15 cm tread): planned footholds were 100% on real flat levels and the convex-region
++//   projection was active (12 mm mean effect), yet over 54 touchdown events the foot landed
++//   a mean of 307 mm (p95 571 mm) from the plan — two full tread depths. The body then
++//   drifted, the hip-centred nominal footholds followed it off the staircase, and the
++//   projection legitimately snapped them onto the adjacent FLOOR (a valid region at z=0):
++//   48% of planned footholds ended up outside the +-0.50 m staircase footprint.
++//
++//   Grandia et al. (2023) close this with an explicit foot-position cost
++//   (`foot_position_x/y/z = 60.0` in ocs2_perceptive_anymal). This constraint is the
++//   equivalent for this formulation: residual = p_foot(x) - p_projected(t), wrapped in a
++//   QuadraticPenalty so it acts as a tracking cost rather than a feasibility barrier.
++//
++// Gating matches FootPlacementConstraint (stance feet, after the initial stand phase), so
++// it commands WHERE a future stance foot must be — which is what steers the swing.
++//
++// Tunables (env, read once): OCS2_FOOT_TRACK_MU (penalty scale, default 60 = ETH's weight),
++//                            OCS2_FOOT_TRACK_WZ (weight on the z row, default 0.3 — the
++//                            swing planner already owns the height profile).
++//
++
++#pragma once
++
++#include <ocs2_quadruped_controller/interface/SwitchedModelReferenceManager.h>
++#include <ocs2_core/constraint/StateConstraint.h>
++#include <ocs2_robotic_tools/end_effector/EndEffectorKinematics.h>
++
++namespace ocs2::legged_robot
++{
++    scalar_t footTrackingMu();
++    scalar_t footTrackingWz();
++
++    class FootTrackingConstraint final : public StateConstraint
++    {
++    public:
++        FootTrackingConstraint(const SwitchedModelReferenceManager& referenceManager,
++                               const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
++                               size_t contactPointIndex);
++
++        ~FootTrackingConstraint() override = default;
++        FootTrackingConstraint* clone() const override { return new FootTrackingConstraint(*this); }
++
++        bool isActive(scalar_t time) const override;
++        size_t getNumConstraints(scalar_t /*time*/) const override { return 3; }
++        vector_t getValue(scalar_t time, const vector_t& state, const PreComputation& preComp) const override;
++        VectorFunctionLinearApproximation getLinearApproximation(scalar_t time, const vector_t& state,
++                                                                 const PreComputation& preComp) const override;
++
++    private:
++        FootTrackingConstraint(const FootTrackingConstraint& rhs);
++
++        /// Projected foothold for this leg at `time`, in world. `ok` is false when no region
++        /// is available (swing with no projection yet), in which case the residual is zeroed
++        /// so the cost contributes nothing instead of pulling the foot to the origin.
++        vector3_t target(scalar_t time, bool& ok) const;
++
++        const SwitchedModelReferenceManager* referenceManagerPtr_;
++        std::unique_ptr<EndEffectorKinematics<scalar_t>> endEffectorKinematicsPtr_;
++        const size_t contactPointIndex_;
++    };
++} // namespace ocs2::legged_robot
+diff --git a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedReferenceManager.h b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedReferenceManager.h
+index 83d5304..8fa76f8 100644
+--- a/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedReferenceManager.h
++++ b/controllers/ocs2_quadruped_controller/include/ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedReferenceManager.h
+@@ -23,6 +23,13 @@ namespace ocs2::legged_robot
+ 
+         const std::shared_ptr<ConvexRegionSelector>& getConvexRegionSelectorPtr() { return convexRegionSelectorPtr_; }
+ 
++        /// const path, needed by FootTrackingConstraint (its methods are const and
++        /// ConvexRegionSelector::getProjection is already const).
++        const std::shared_ptr<ConvexRegionSelector>& getConvexRegionSelectorPtrConst() const
++        {
++            return convexRegionSelectorPtr_;
++        }
++
+         contact_flag_t getFootPlacementFlags(scalar_t time) const;
+ 
+     protected:
 diff --git a/controllers/ocs2_quadruped_controller/src/FSM/StateOCS2.cpp b/controllers/ocs2_quadruped_controller/src/FSM/StateOCS2.cpp
 index f60df3c..c3c4afa 100644
 --- a/controllers/ocs2_quadruped_controller/src/FSM/StateOCS2.cpp
@@ -304,10 +537,25 @@ index 1298b8e..cf64484 100644
          }
      }
 diff --git a/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp b/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp
-index c375e73..980ca49 100644
+index c375e73..71a9dfa 100644
 --- a/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp
 +++ b/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp
-@@ -39,7 +39,12 @@ namespace ocs2::legged_robot
+@@ -27,6 +27,14 @@ namespace ocs2::legged_robot
+         loadData::loadCppDataType(reference_file, "targetRotationVelocity", target_rotation_velocity_);
+         loadData::loadCppDataType(reference_file, "targetDisplacementVelocity", target_displacement_velocity_);
+ 
++        // Print the regulation config. OCS2_LATERAL_HOLD was added on 2026-11-24 but was
++        // not forwarded by the launch file, so there was no way to tell from a log which
++        // behaviour a run actually used -- and an A/B would have compared ON against ON.
++        RCLCPP_INFO(node_->get_logger(),
++                    "[TARGET-CFG] lateral_hold=%s rate=%.3f m/s heading_hold=%s  (OCS2_LATERAL_HOLD=%s)",
++                    lateral_hold_ ? "ON" : "OFF", lateral_rate_, heading_hold_ ? "ON" : "OFF",
++                    std::getenv("OCS2_LATERAL_HOLD") ? std::getenv("OCS2_LATERAL_HOLD") : "unset");
++
+         twist_sub_ = node_->create_subscription<geometry_msgs::msg::Twist>(
+             "/cmd_vel", 10, [this](const geometry_msgs::msg::Twist::SharedPtr msg)
+             {
+@@ -39,7 +47,12 @@ namespace ocs2::legged_robot
      void TargetManager::update(SystemObservation& observation)
      {
          vector_t cmdGoal = vector_t::Zero(6);
@@ -321,7 +569,7 @@ index c375e73..980ca49 100644
          {
              cmdGoal[0] = ctrl_component_.control_inputs_.ly * target_displacement_velocity_;
              cmdGoal[1] = -ctrl_component_.control_inputs_.lx * target_displacement_velocity_;
-@@ -64,13 +69,34 @@ namespace ocs2::legged_robot
+@@ -64,13 +77,82 @@ namespace ocs2::legged_robot
          const Eigen::Matrix<scalar_t, 3, 1> zyx = currentPose.tail(3);
          vector_t cmd_vel_rot = getRotationMatrixFromZyxEulerAngles(zyx) * cmdGoal.head(3);
  
@@ -346,17 +594,185 @@ index c375e73..980ca49 100644
 +            }
 +        }
 +
++
++        // LATERAL POSITION HOLD (2026-11-24). Mirrors the heading hold above, for the same
++        // reason and with the same lifecycle.
++        //
++        // The target below was `currentPose(1) + cmd*T` on BOTH axes -- i.e. 'wherever I am
++        // now, plus velocity x time'. Lateral POSITION was therefore never regulated: any
++        // drift silently became the new reference, so disturbance integrated as a random
++        // walk. MEASURED over 59 logged runs on the cage staircase: every traverse had
++        // |dy| < 0.10 m and every failure |dy| > 0.50 m, on a staircase 1 m wide. An
++        // external yaw PD (drive_ocs2.py --laty) approximated this from outside and only
++        // reached 2/3; regulating the position inside the MPC cost is the actual fix.
++        //
++        // Forward (x) still integrates -- we want progress. Only y is anchored, and a
++        // deliberate strafe command re-anchors it, exactly as a turn re-anchors the yaw.
++        // OCS2_LATERAL_HOLD=0 restores the old behaviour for an A/B.
++        if (!lateral_ref_set_ && !hold_)
++        {
++            lateral_ref_ = currentPose(1);
++            lateral_ref_set_ = true;
++        }
++        scalar_t target_y = currentPose(1) + cmd_vel_rot(1) * time_to_target_;
++        if (lateral_hold_ && lateral_ref_set_)
++        {
++            if (std::abs(cmd_vel_rot(1)) < 1e-3)
++            {
++                // RATE-LIMITED correction toward the reference, not the raw reference.
++                // MEASURED (2026-11-30, 3 runs each on the cage staircase): the unbounded
++                // version made drift WORSE than the external PD it was meant to replace --
++                // ymax 0.517-1.293 vs 0.378-0.888, 0/3 climbs vs 1/3. With 0.5 m of accumulated
++                // drift a fixed reference demands 0.5 m of lateral motion inside the 1 s
++                // horizon, which dynamic_walk cannot deliver; the MPC spends its authority
++                // staggering sideways instead of climbing. This is the SAME failure already
++                // recorded for the external PD at kp=2.0 ("holds the line but stalls at the
++                // first riser -- it eats the command authority needed to climb"), and the
++                // reason the external PD works at all is that it saturates at --latmax=0.35.
++                // So bound the in-MPC correction the same way: approach the reference at no
++                // more than lateral_rate_ m/s. OCS2_LATERAL_RATE tunes it, 0 = unbounded.
++                const scalar_t err = lateral_ref_ - currentPose(1);
++                const scalar_t cap = lateral_rate_ * time_to_target_;
++                target_y = (lateral_rate_ > 0.0 && std::abs(err) > cap)
++                               ? currentPose(1) + (err > 0 ? cap : -cap)
++                               : lateral_ref_;
++            }
++            else
++            {
++                lateral_ref_ = target_y;   // strafing: re-anchor
++            }
++        }
          const vector_t targetPose = [&]
          {
              vector_t target(6);
              target(0) = currentPose(0) + cmd_vel_rot(0) * time_to_target_;
-             target(1) = currentPose(1) + cmd_vel_rot(1) * time_to_target_;
+-            target(1) = currentPose(1) + cmd_vel_rot(1) * time_to_target_;
++            target(1) = target_y;
              target(2) = command_height_;
 -            target(3) = currentPose(3) + cmdGoal(3) * time_to_target_;
 +            target(3) = target_yaw;
              target(4) = 0;
              target(5) = 0;
              return target;
+diff --git a/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp.bak_latpos b/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp.bak_latpos
+new file mode 100644
+index 0000000..980ca49
+--- /dev/null
++++ b/controllers/ocs2_quadruped_controller/src/control/TargetManager.cpp.bak_latpos
+@@ -0,0 +1,113 @@
++//
++// Created by tlab-uav on 24-9-30.
++//
++
++#include "ocs2_quadruped_controller/control/TargetManager.h"
++
++#include <ocs2_core/misc/LoadData.h>
++#include <ocs2_robotic_tools/common/RotationTransforms.h>
++
++#include <utility>
++
++namespace ocs2::legged_robot
++{
++    TargetManager::TargetManager(CtrlInterfaces& ctrl_component,
++                                 rclcpp_lifecycle::LifecycleNode::SharedPtr node,
++                                 const std::shared_ptr<ReferenceManagerInterface>& referenceManagerPtr,
++                                 const std::string& task_file,
++                                 const std::string& reference_file)
++        : ctrl_component_(ctrl_component),
++          referenceManagerPtr_(referenceManagerPtr),
++          node_(std::move(node))
++    {
++        default_joint_state_ = vector_t::Zero(12);
++        loadData::loadCppDataType(reference_file, "comHeight", command_height_);
++        loadData::loadEigenMatrix(reference_file, "defaultJointState", default_joint_state_);
++        loadData::loadCppDataType(task_file, "mpc.timeHorizon", time_to_target_);
++        loadData::loadCppDataType(reference_file, "targetRotationVelocity", target_rotation_velocity_);
++        loadData::loadCppDataType(reference_file, "targetDisplacementVelocity", target_displacement_velocity_);
++
++        twist_sub_ = node_->create_subscription<geometry_msgs::msg::Twist>(
++            "/cmd_vel", 10, [this](const geometry_msgs::msg::Twist::SharedPtr msg)
++            {
++                buffer_.writeFromNonRT(*msg);
++                twist_count = ctrl_component_.frequency_ / 5;
++                RCLCPP_INFO(node_->get_logger(), "Twist count: %i", twist_count);
++            });
++    }
++
++    void TargetManager::update(SystemObservation& observation)
++    {
++        vector_t cmdGoal = vector_t::Zero(6);
++        if (hold_)
++        {
++            // Settle window right after the stand-up hand-off: hold zero velocity so the MPC
++            // stabilizes the standing pose before any commanded motion is applied.
++        }
++        else if (buffer_.readFromRT() == nullptr || twist_count <= 0)
++        {
++            cmdGoal[0] = ctrl_component_.control_inputs_.ly * target_displacement_velocity_;
++            cmdGoal[1] = -ctrl_component_.control_inputs_.lx * target_displacement_velocity_;
++            cmdGoal[2] = ctrl_component_.control_inputs_.ry;
++            cmdGoal[3] = -ctrl_component_.control_inputs_.rx * target_rotation_velocity_;
++        }
++        else
++        {
++            const geometry_msgs::msg::Twist twist = *buffer_.readFromRT();
++            cmdGoal[0] = twist.linear.x;
++            cmdGoal[1] = twist.linear.y;
++            cmdGoal[2] = 0;
++            cmdGoal[3] = twist.angular.z;
++            twist_count--;
++            if (twist_count <= 0)
++            {
++                buffer_.reset();
++            }
++        }
++
++        const vector_t currentPose = observation.state.segment<6>(6);
++        const Eigen::Matrix<scalar_t, 3, 1> zyx = currentPose.tail(3);
++        vector_t cmd_vel_rot = getRotationMatrixFromZyxEulerAngles(zyx) * cmdGoal.head(3);
++
++        // Heading hold: capture a reference yaw the first time we command motion; while not turning,
++        // steer the target yaw back to it (correcting the random-walk); while turning, follow the
++        // yaw-rate command and re-anchor the reference.
++        if (!heading_ref_set_ && !hold_)
++        {
++            heading_ref_ = currentPose(3);
++            heading_ref_set_ = true;
++        }
++        scalar_t target_yaw = currentPose(3) + cmdGoal(3) * time_to_target_;
++        if (heading_hold_ && heading_ref_set_)
++        {
++            if (std::abs(cmdGoal(3)) < 1e-3)
++            {
++                target_yaw = heading_ref_; // hold: MPC drives yaw back to the reference
++            }
++            else
++            {
++                heading_ref_ = target_yaw;  // turning: re-anchor
++            }
++        }
++
++        const vector_t targetPose = [&]
++        {
++            vector_t target(6);
++            target(0) = currentPose(0) + cmd_vel_rot(0) * time_to_target_;
++            target(1) = currentPose(1) + cmd_vel_rot(1) * time_to_target_;
++            target(2) = command_height_;
++            target(3) = target_yaw;
++            target(4) = 0;
++            target(5) = 0;
++            return target;
++        }();
++
++        const scalar_t targetReachingTime = observation.time + time_to_target_;
++        auto trajectories =
++            targetPoseToTargetTrajectories(targetPose, observation, targetReachingTime);
++        trajectories.stateTrajectory[0].head(3) = cmd_vel_rot;
++        trajectories.stateTrajectory[1].head(3) = cmd_vel_rot;
++
++        referenceManagerPtr_->setTargetTrajectories(std::move(trajectories));
++    }
++}
 diff --git a/controllers/ocs2_quadruped_controller/src/estimator/GroundTruth.cpp b/controllers/ocs2_quadruped_controller/src/estimator/GroundTruth.cpp
 index 3b565f8..94b3a5c 100644
 --- a/controllers/ocs2_quadruped_controller/src/estimator/GroundTruth.cpp
@@ -407,10 +823,20 @@ index c64c767..136a771 100644
          for (int i = 0; i < size; i++)
          {
 diff --git a/controllers/ocs2_quadruped_controller/src/interface/LeggedInterface.cpp b/controllers/ocs2_quadruped_controller/src/interface/LeggedInterface.cpp
-index 3bc34e7..be35e32 100644
+index 3bc34e7..9b43929 100644
 --- a/controllers/ocs2_quadruped_controller/src/interface/LeggedInterface.cpp
 +++ b/controllers/ocs2_quadruped_controller/src/interface/LeggedInterface.cpp
-@@ -160,7 +160,8 @@ namespace ocs2::legged_robot
+@@ -2,6 +2,9 @@
+ // Created by qiayuan on 2022/7/16.
+ //
+ 
++#include <pinocchio/fwd.hpp>
++#include <pinocchio/multibody/model.hpp>
++#include <iostream>
+ #include "ocs2_quadruped_controller/interface/LeggedInterface.h"
+ 
+ #include <memory>
+@@ -160,7 +163,8 @@ namespace ocs2::legged_robot
          // Self-collision avoidance constraint
          problem_ptr_->stateSoftConstraintPtr->add("selfCollision",
                                                    getSelfCollisionConstraint(
@@ -420,7 +846,7 @@ index 3bc34e7..be35e32 100644
  
          // Setup Problem PreComputation
          problem_ptr_->preComputationPtr = std::make_unique<LeggedRobotPreComputation>(
-@@ -390,6 +391,7 @@ namespace ocs2::legged_robot
+@@ -390,6 +394,7 @@ namespace ocs2::legged_robot
  
      std::unique_ptr<StateCost> LeggedInterface::getSelfCollisionConstraint(const PinocchioInterface& pinocchioInterface,
                                                                             const std::string& taskFile,
@@ -428,7 +854,7 @@ index 3bc34e7..be35e32 100644
                                                                             const std::string& prefix,
                                                                             bool verbose)
      {
-@@ -412,8 +414,11 @@ namespace ocs2::legged_robot
+@@ -412,8 +417,11 @@ namespace ocs2::legged_robot
          loadData::loadStdVectorOfPair(taskFile, prefix + ".collisionObjectPairs", collisionObjectPairs, verbose);
          loadData::loadStdVectorOfPair(taskFile, prefix + ".collisionLinkPairs", collisionLinkPairs, verbose);
  
@@ -442,13 +868,26 @@ index 3bc34e7..be35e32 100644
          {
              std::cerr << " #### =============================================================================\n";
 diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootPlacementConstraint.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootPlacementConstraint.cpp
-index 16c7032..a8cc1c8 100644
+index 16c7032..af0e6d4 100644
 --- a/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootPlacementConstraint.cpp
 +++ b/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootPlacementConstraint.cpp
-@@ -40,6 +40,13 @@ namespace ocs2::legged_robot
+@@ -2,6 +2,11 @@
+ // Created by biao on 3/21/25.
+ //
+ 
++#include <limits>
++#include <algorithm>
++#include <cmath>
++#include <iostream>
++#include <atomic>
+ #include "ocs2_quadruped_controller/perceptive/constraint/FootPlacementConstraint.h"
+ #include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedPrecomputation.h"
+ #include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedReferenceManager.h"
+@@ -40,7 +45,52 @@ namespace ocs2::legged_robot
      {
          const auto param = cast<PerceptiveLeggedPrecomputation>(preComp).getFootPlacementConParameters()[
              contactPointIndex_];
+-        return param.a * endEffectorKinematicsPtr_->getPosition(state).front() + param.b;
 +        // The precomputation only fills params for feet with a valid planar region; if this foot's
 +        // params are empty (swing / no region) while the constraint is active, param.a * foot is an
 +        // invalid empty-matrix product (SIGSEGV). Return a trivially-satisfied constraint instead.
@@ -456,10 +895,49 @@ index 16c7032..a8cc1c8 100644
 +        {
 +            return vector_t::Ones(numVertices_);
 +        }
-         return param.a * endEffectorKinematicsPtr_->getPosition(state).front() + param.b;
++        const auto positionVec = endEffectorKinematicsPtr_->getPosition(state);
++        if (positionVec.empty()) { return vector_t::Ones(numVertices_); }
++        const vector_t val = param.a * positionVec.front() + param.b;
++        // SAMPLED clearance monitor (every 500th call, so it costs ~nothing in the ~2 kHz
++        // solver path). Reports where footholds actually sit relative to the convex region:
++        // (a_i.p + b_i)/||a_i|| is the signed distance to edge i AFTER the inset, so adding
++        // the inset back gives distance to the real region edge. Negative => outside.
++        {
++            static std::atomic<long> calls{0};
++            if ((++calls % 500) == 0)
++            {
++                static std::atomic<long> n{0}, neg{0}, mm_sum{0}, mm_min{1000000};
++                scalar_t dmin = std::numeric_limits<scalar_t>::max();
++                for (long r = 0; r < val.size(); ++r)
++                {
++                    const scalar_t an = param.a.row(r).norm();
++                    if (an > 1e-9) { dmin = std::min(dmin, val(r) / an); }
++                }
++                if (dmin < std::numeric_limits<scalar_t>::max())
++                {
++                    const long mm = static_cast<long>((dmin + footholdMarginUsed()) * 1000.0);
++                    const long c = ++n;
++                    mm_sum += mm;
++                    if (mm < 0) { ++neg; }
++                    long cur = mm_min.load();
++                    while (mm < cur && !mm_min.compare_exchange_weak(cur, mm)) {}
++                    if (c % 400 == 0)
++                    {
++                        std::cerr << "[FP-CLEARANCE] n=" << c
++                                  << " mean=" << (mm_sum.load() / (double)c) << "mm"
++                                  << " min=" << mm_min.load() << "mm"
++                                  << " outside=" << (100.0 * neg.load() / c) << "%"
++                                  << " (inset " << (footholdMarginUsed() * 1000.0) << "mm)"
++                                  << std::endl;
++                    }
++                }
++            }
++        }
++        return val;
      }
  
-@@ -51,6 +58,11 @@ namespace ocs2::legged_robot
+     VectorFunctionLinearApproximation FootPlacementConstraint::getLinearApproximation(
+@@ -51,8 +101,45 @@ namespace ocs2::legged_robot
              numVertices_, state.size(), 0);
          const auto param = cast<PerceptiveLeggedPrecomputation>(preComp).getFootPlacementConParameters()[
              contactPointIndex_];
@@ -469,13 +947,241 @@ index 16c7032..a8cc1c8 100644
 +            return approx;
 +        }
  
-         const auto positionApprox = endEffectorKinematicsPtr_->getPositionLinearApproximation(state).front();
+-        const auto positionApprox = endEffectorKinematicsPtr_->getPositionLinearApproximation(state).front();
++        // `.front()` on an empty vector is undefined behaviour. The kinematics
++        // returns one entry per tracked end-effector; if the precomputation has
++        // not populated it for this query, that vector is EMPTY and the old code
++        // dereferenced it -> SIGSEGV inside SqpSolver::setupQuadraticSubproblem.
++        const auto positionApproxVec = endEffectorKinematicsPtr_->getPositionLinearApproximation(state);
++        if (positionApproxVec.empty())
++        {
++            static std::atomic<bool> warned{false};
++            if (!warned.exchange(true))
++            {
++                std::cerr << "[FP-CONSTRAINT] getPositionLinearApproximation returned EMPTY for foot "
++                          << contactPointIndex_ << " -- returning a trivially satisfied constraint."
++                          << std::endl;
++            }
++            approx.f = vector_t::Ones(numVertices_);
++            return approx;
++        }
++        const auto& positionApprox = positionApproxVec.front();
++        if (param.a.cols() != positionApprox.f.size() ||
++            positionApprox.dfdx.rows() != param.a.cols() ||
++            positionApprox.dfdx.cols() != state.size())
++        {
++            static std::atomic<bool> warned2{false};
++            if (!warned2.exchange(true))
++            {
++                std::cerr << "[FP-CONSTRAINT] dimension mismatch: a=" << param.a.rows() << "x"
++                          << param.a.cols() << " f=" << positionApprox.f.size()
++                          << " dfdx=" << positionApprox.dfdx.rows() << "x" << positionApprox.dfdx.cols()
++                          << " state=" << state.size() << std::endl;
++            }
++            approx.f = vector_t::Ones(numVertices_);
++            return approx;
++        }
          approx.f = param.a * positionApprox.f + param.b;
+         approx.dfdx = param.a * positionApprox.dfdx;
+         return approx;
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootTrackingConstraint.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootTrackingConstraint.cpp
+new file mode 100644
+index 0000000..99bb5be
+--- /dev/null
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/constraint/FootTrackingConstraint.cpp
+@@ -0,0 +1,134 @@
++//
++// FootTrackingConstraint — see the header for the measurement that motivated it.
++//
++
++#include <atomic>
++#include <cstdlib>
++#include <iostream>
++#include <limits>
++
++#include "ocs2_quadruped_controller/perceptive/constraint/FootTrackingConstraint.h"
++#include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedReferenceManager.h"
++
++namespace ocs2::legged_robot
++{
++    scalar_t footTrackingMu()
++    {
++        static const scalar_t v = []
++        {
++            const char* e = std::getenv("OCS2_FOOT_TRACK_MU");
++            const scalar_t x = (e != nullptr) ? std::atof(e) : 60.0;
++            std::cerr << "[FP-TRACK] foot-position tracking mu = " << x
++                      << "  (ETH foot_position weight is 60)" << std::endl;
++            return x;
++        }();
++        return v;
++    }
++
++    scalar_t footTrackingWz()
++    {
++        static const scalar_t v = []
++        {
++            const char* e = std::getenv("OCS2_FOOT_TRACK_WZ");
++            const scalar_t x = (e != nullptr) ? std::atof(e) : 0.3;
++            std::cerr << "[FP-TRACK] z-row weight = " << x
++                      << "  (swing planner already owns the height profile)" << std::endl;
++            return x;
++        }();
++        return v;
++    }
++
++    FootTrackingConstraint::FootTrackingConstraint(const SwitchedModelReferenceManager& referenceManager,
++                                                   const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
++                                                   size_t contactPointIndex)
++        : StateConstraint(ConstraintOrder::Linear),
++          referenceManagerPtr_(&referenceManager),
++          endEffectorKinematicsPtr_(endEffectorKinematics.clone()),
++          contactPointIndex_(contactPointIndex)
++    {
++    }
++
++    FootTrackingConstraint::FootTrackingConstraint(const FootTrackingConstraint& rhs)
++        : StateConstraint(ConstraintOrder::Linear),
++          referenceManagerPtr_(rhs.referenceManagerPtr_),
++          endEffectorKinematicsPtr_(rhs.endEffectorKinematicsPtr_->clone()),
++          contactPointIndex_(rhs.contactPointIndex_)
++    {
++    }
++
++    bool FootTrackingConstraint::isActive(scalar_t time) const
++    {
++        // Same gate as FootPlacementConstraint: a FUTURE stance foot, after the initial
++        // stand phase. Constraining an already-planted foot cannot choose a foothold, and
++        // the receding horizon is what turns a future-stance target into a swing command.
++        return dynamic_cast<const PerceptiveLeggedReferenceManager&>(*referenceManagerPtr_)
++            .getFootPlacementFlags(time)[contactPointIndex_];
++    }
++
++    vector3_t FootTrackingConstraint::target(scalar_t time, bool& ok) const
++    {
++        const auto& selector = dynamic_cast<const PerceptiveLeggedReferenceManager&>(*referenceManagerPtr_)
++            .getConvexRegionSelectorPtrConst();
++        if (selector == nullptr)
++        {
++            ok = false;
++            return vector3_t::Zero();
++        }
++        const auto projection = selector->getProjection(contactPointIndex_, time);
++        if (projection.regionPtr == nullptr)
++        {
++            ok = false;
++            return vector3_t::Zero();
++        }
++        ok = true;
++        return projection.positionInWorld;
++    }
++
++    vector_t FootTrackingConstraint::getValue(scalar_t time, const vector_t& state,
++                                             const PreComputation& /*preComp*/) const
++    {
++        bool ok = false;
++        const vector3_t tgt = target(time, ok);
++        const auto posVec = endEffectorKinematicsPtr_->getPosition(state);
++        if (!ok || posVec.empty())
++        {
++            return vector_t::Zero(3); // contributes nothing
++        }
++        vector_t r = posVec.front() - tgt;
++        r(2) *= footTrackingWz();
++
++        return r;
++    }
++
++    VectorFunctionLinearApproximation FootTrackingConstraint::getLinearApproximation(
++        scalar_t time, const vector_t& state, const PreComputation& /*preComp*/) const
++    {
++        VectorFunctionLinearApproximation approx = VectorFunctionLinearApproximation::Zero(3, state.size(), 0);
++        bool ok = false;
++        const vector3_t tgt = target(time, ok);
++        const auto approxVec = endEffectorKinematicsPtr_->getPositionLinearApproximation(state);
++        if (!ok || approxVec.empty())
++        {
++            return approx; // f = 0, dfdx = 0
++        }
++        const auto& p = approxVec.front();
++        if (p.dfdx.rows() != 3 || p.dfdx.cols() != static_cast<long>(state.size()))
++        {
++            static std::atomic<bool> warned{false};
++            if (!warned.exchange(true))
++            {
++                std::cerr << "[FP-TRACK] dfdx dimension mismatch: " << p.dfdx.rows() << "x"
++                          << p.dfdx.cols() << " vs state " << state.size()
++                          << " -- tracking cost disabled for this call." << std::endl;
++            }
++            return approx;
++        }
++        approx.f = p.f - tgt;
++        approx.dfdx = p.dfdx;
++        // Down-weight the vertical row consistently in both value and Jacobian.
++        const scalar_t wz = footTrackingWz();
++        approx.f(2) *= wz;
++        approx.dfdx.row(2) *= wz;
++        return approx;
++    }
++} // namespace ocs2::legged_robot
 diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp
-index ac847f3..21e1f3a 100644
+index ac847f3..bc37c5e 100644
 --- a/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp
 +++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp
-@@ -98,8 +98,31 @@ namespace ocs2::legged_robot
+@@ -24,23 +24,46 @@ namespace ocs2::legged_robot
+     {
+     }
+ 
++    namespace
++    {
++        // `findIndexInTimeArray` returns a value in [0, timeEvents.size()], i.e. it CAN return
++        // one past the last phase when the queried time lies beyond the planned horizon -- which
++        // the MPC does at the horizon edge and before the first plan update. The three accessors
++        // below then indexed std::vector out of bounds (undefined behaviour, observed as a
++        // SIGSEGV in the MPC thread the moment the foot-placement constraint is enabled; it is
++        // why that constraint had been switched off).
++        // Clamping to the last valid phase is the correct behaviour here: the planner holds the
++        // final phase's region beyond the horizon anyway.
++        inline size_t clampPhaseIndex(size_t index, size_t size)
++        {
++            if (size == 0) { return 0; }
++            return index < size ? index : size - 1;
++        }
++    } // namespace
++
+     convex_plane_decomposition::PlanarTerrainProjection ConvexRegionSelector::getProjection(
+         size_t leg, scalar_t time) const
+     {
+-        const auto index = lookup::findIndexInTimeArray(timeEvents_[leg], time);
+-        return feetProjections_[leg][index];
++        const auto& v = feetProjections_[leg];
++        if (v.empty()) { return {}; }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
+     }
+ 
+     convex_plane_decomposition::CgalPolygon2d ConvexRegionSelector::getConvexPolygon(size_t leg, scalar_t time) const
+     {
+-        const auto index = lookup::findIndexInTimeArray(timeEvents_[leg], time);
+-        return convexPolygons_[leg][index];
++        const auto& v = convexPolygons_[leg];
++        if (v.empty()) { return {}; }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
+     }
+ 
+     vector3_t ConvexRegionSelector::getNominalFootholds(size_t leg, scalar_t time) const
+     {
+-        const auto index = lookup::findIndexInTimeArray(timeEvents_[leg], time);
+-        return nominalFootholds_[leg][index];
++        const auto& v = nominalFootholds_[leg];
++        if (v.empty()) { return vector3_t::Zero(); }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
+     }
+ 
+     void ConvexRegionSelector::update(const ModeSchedule& modeSchedule, scalar_t initTime, const vector_t& initState,
+@@ -98,8 +121,31 @@ namespace ocs2::legged_robot
                      {
                          vector3_t footPos = getNominalFoothold(leg, standMiddleTime, initState, targetTrajectories);
                          auto penaltyFunction = [](const vector3_t& /*projectedPoint*/) { return 0.0; };
@@ -507,19 +1213,622 @@ index ac847f3..21e1f3a 100644
                          scalar_t growthFactor = 1.05;
                          const auto convexRegion = convex_plane_decomposition::growConvexPolygonInsideShape(
                              projection.regionPtr->boundaryWithInset.boundary, projection.positionInTerrainFrame,
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp.bak_hyst b/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp.bak_hyst
+new file mode 100644
+index 0000000..bc37c5e
+--- /dev/null
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp.bak_hyst
+@@ -0,0 +1,253 @@
++//
++// Created by biao on 3/21/25.
++//
++
++#include <ocs2_quadruped_controller/perceptive/interface/ConvexRegionSelector.h>
++
++#include <ocs2_centroidal_model/AccessHelperFunctions.h>
++#include <ocs2_core/misc/Lookup.h>
++#include <ocs2_legged_robot/gait/MotionPhaseDefinition.h>
++
++#include <convex_plane_decomposition/ConvexRegionGrowing.h>
++
++namespace ocs2::legged_robot
++{
++    ConvexRegionSelector::ConvexRegionSelector(CentroidalModelInfo info,
++                                               std::shared_ptr<convex_plane_decomposition::PlanarTerrain>
++                                               planarTerrainPtr,
++                                               const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
++                                               size_t numVertices)
++        : info_(std::move(info)),
++          numVertices_(numVertices),
++          planarTerrainPtr_(std::move(planarTerrainPtr)),
++          endEffectorKinematicsPtr_(endEffectorKinematics.clone())
++    {
++    }
++
++    namespace
++    {
++        // `findIndexInTimeArray` returns a value in [0, timeEvents.size()], i.e. it CAN return
++        // one past the last phase when the queried time lies beyond the planned horizon -- which
++        // the MPC does at the horizon edge and before the first plan update. The three accessors
++        // below then indexed std::vector out of bounds (undefined behaviour, observed as a
++        // SIGSEGV in the MPC thread the moment the foot-placement constraint is enabled; it is
++        // why that constraint had been switched off).
++        // Clamping to the last valid phase is the correct behaviour here: the planner holds the
++        // final phase's region beyond the horizon anyway.
++        inline size_t clampPhaseIndex(size_t index, size_t size)
++        {
++            if (size == 0) { return 0; }
++            return index < size ? index : size - 1;
++        }
++    } // namespace
++
++    convex_plane_decomposition::PlanarTerrainProjection ConvexRegionSelector::getProjection(
++        size_t leg, scalar_t time) const
++    {
++        const auto& v = feetProjections_[leg];
++        if (v.empty()) { return {}; }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
++    }
++
++    convex_plane_decomposition::CgalPolygon2d ConvexRegionSelector::getConvexPolygon(size_t leg, scalar_t time) const
++    {
++        const auto& v = convexPolygons_[leg];
++        if (v.empty()) { return {}; }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
++    }
++
++    vector3_t ConvexRegionSelector::getNominalFootholds(size_t leg, scalar_t time) const
++    {
++        const auto& v = nominalFootholds_[leg];
++        if (v.empty()) { return vector3_t::Zero(); }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
++    }
++
++    void ConvexRegionSelector::update(const ModeSchedule& modeSchedule, scalar_t initTime, const vector_t& initState,
++                                      TargetTrajectories& targetTrajectories)
++    {
++        planarTerrain_ = *planarTerrainPtr_;
++        // Need copy storage it since PlanarTerrainProjection.regionPtr is a pointer
++        const auto& modeSequence = modeSchedule.modeSequence;
++        const auto& eventTimes = modeSchedule.eventTimes;
++        const auto contactFlagStocks = extractContactFlags(modeSequence);
++        const size_t numPhases = modeSequence.size();
++
++        // Find start and final index of time for legs
++        feet_array_t<std::vector<int>> startIndices;
++        feet_array_t<std::vector<int>> finalIndices;
++        for (size_t leg = 0; leg < info_.numThreeDofContacts; leg++)
++        {
++            startIndices[leg] = std::vector<int>(numPhases, 0);
++            finalIndices[leg] = std::vector<int>(numPhases, 0);
++            // find the startTime and finalTime indices for swing feet
++            for (size_t i = 0; i < numPhases; i++)
++            {
++                // skip if it is a stance leg
++                if (contactFlagStocks[leg][i])
++                {
++                    std::tie(startIndices[leg][i], finalIndices[leg][i]) = findIndex(i, contactFlagStocks[leg]);
++                }
++            }
++        }
++
++        for (size_t leg = 0; leg < info_.numThreeDofContacts; leg++)
++        {
++            feetProjections_[leg].clear();
++            convexPolygons_[leg].clear();
++            nominalFootholds_[leg].clear();
++            feetProjections_[leg].resize(numPhases);
++            convexPolygons_[leg].resize(numPhases);
++            nominalFootholds_[leg].resize(numPhases);
++            middleTimes_[leg].clear();
++            initStandFinalTime_[leg] = 0;
++
++            scalar_t lastStandMiddleTime = NAN;
++            // Stand leg foot
++            for (size_t i = 0; i < numPhases; ++i)
++            {
++                if (contactFlagStocks[leg][i])
++                {
++                    const int standStartIndex = startIndices[leg][i];
++                    const int standFinalIndex = finalIndices[leg][i];
++                    const scalar_t standStartTime = eventTimes[standStartIndex];
++                    const scalar_t standFinalTime = eventTimes[standFinalIndex];
++                    const scalar_t standMiddleTime = standStartTime + (standFinalTime - standStartTime) / 2;
++
++                    if (!numerics::almost_eq(standMiddleTime, lastStandMiddleTime))
++                    {
++                        vector3_t footPos = getNominalFoothold(leg, standMiddleTime, initState, targetTrajectories);
++                        auto penaltyFunction = [](const vector3_t& /*projectedPoint*/) { return 0.0; };
++                        // Skip if there is no planar region under this foothold (empty terrain, or the
++                        // foot projects outside every region): the returned regionPtr is null and
++                        // dereferencing it below is a SIGSEGV. Fall back to the previous projection.
++                        if (planarTerrain_.planarRegions.empty())
++                        {
++                            if (i > 0)
++                            {
++                                feetProjections_[leg][i] = feetProjections_[leg][i - 1];
++                                convexPolygons_[leg][i] = convexPolygons_[leg][i - 1];
++                                nominalFootholds_[leg][i] = nominalFootholds_[leg][i - 1];
++                            }
++                            continue;
++                        }
++                        const auto projection = getBestPlanarRegionAtPositionInWorld(
++                            footPos, planarTerrain_.planarRegions, penaltyFunction);
++                        if (projection.regionPtr == nullptr)
++                        {
++                            if (i > 0)
++                            {
++                                feetProjections_[leg][i] = feetProjections_[leg][i - 1];
++                                convexPolygons_[leg][i] = convexPolygons_[leg][i - 1];
++                                nominalFootholds_[leg][i] = nominalFootholds_[leg][i - 1];
++                            }
++                            continue;
++                        }
++                        scalar_t growthFactor = 1.05;
++                        const auto convexRegion = convex_plane_decomposition::growConvexPolygonInsideShape(
++                            projection.regionPtr->boundaryWithInset.boundary, projection.positionInTerrainFrame,
++                            numVertices_, growthFactor);
++
++                        feetProjections_[leg][i] = projection;
++                        convexPolygons_[leg][i] = convexRegion;
++                        nominalFootholds_[leg][i] = footPos;
++                        middleTimes_[leg].push_back(standMiddleTime);
++                    }
++                    else
++                    {
++                        feetProjections_[leg][i] = feetProjections_[leg][i - 1];
++                        convexPolygons_[leg][i] = convexPolygons_[leg][i - 1];
++                        nominalFootholds_[leg][i] = nominalFootholds_[leg][i - 1];
++                    }
++
++                    if (standStartTime < initTime && initTime < standFinalTime)
++                    {
++                        initStandFinalTime_[leg] = standFinalTime;
++                    }
++                }
++            }
++        }
++
++        for (size_t leg = 0; leg < info_.numThreeDofContacts; leg++)
++        {
++            timeEvents_[leg] = eventTimes;
++        }
++    }
++
++    feet_array_t<std::vector<bool>> ConvexRegionSelector::extractContactFlags(
++        const std::vector<size_t>& phaseIDsStock) const
++    {
++        const size_t numPhases = phaseIDsStock.size();
++
++        feet_array_t<std::vector<bool>> contactFlagStock;
++        std::fill(contactFlagStock.begin(), contactFlagStock.end(), std::vector<bool>(numPhases));
++
++        for (size_t i = 0; i < numPhases; i++)
++        {
++            const auto contactFlag = modeNumber2StanceLeg(phaseIDsStock[i]);
++            for (size_t j = 0; j < info_.numThreeDofContacts; j++)
++            {
++                contactFlagStock[j][i] = contactFlag[j];
++            }
++        }
++        return contactFlagStock;
++    }
++
++    std::pair<int, int> ConvexRegionSelector::findIndex(size_t index, const std::vector<bool>& contactFlagStock)
++    {
++        const size_t numPhases = contactFlagStock.size();
++
++        if (!contactFlagStock[index])
++        {
++            return {0, 0};
++        }
++
++        // find the starting time
++        int startTimesIndex = 0;
++        for (int ip = index - 1; ip >= 0; ip--)
++        {
++            if (!contactFlagStock[ip])
++            {
++                startTimesIndex = ip;
++                break;
++            }
++        }
++        // find the final time
++        int finalTimesIndex = numPhases - 2;
++        for (size_t ip = index + 1; ip < numPhases; ip++)
++        {
++            if (!contactFlagStock[ip])
++            {
++                finalTimesIndex = ip - 1;
++                break;
++            }
++        }
++        return {startTimesIndex, finalTimesIndex};
++    }
++
++    vector3_t ConvexRegionSelector::getNominalFoothold(size_t leg, scalar_t time, const vector_t& initState,
++                                                       TargetTrajectories& targetTrajectories)
++    {
++        scalar_t height = 0.4;
++
++        vector_t desiredState = targetTrajectories.getDesiredState(time);
++        vector3_t desiredVel = centroidal_model::getNormalizedMomentum(desiredState, info_).head(3);
++        vector3_t measuredVel = centroidal_model::getNormalizedMomentum(initState, info_).head(3);
++
++        auto feedback = (vector3_t() << (std::sqrt(height / 9.81) * (measuredVel - desiredVel)).head(2), 0).finished();
++        vector_t zyx = centroidal_model::getBasePose(desiredState, info_).tail(3);
++        scalar_t offset = tan(-zyx(1)) * height;
++        vector3_t offsetVector(offset * cos(-zyx(1)), 0, offset * sin(-zyx(1)));
++        matrix3_t R;
++        scalar_t z = zyx(0);
++        R << cos(z), -sin(z), 0, // clang-format off
++             sin(z), cos(z), 0,
++             0, 0, 1;  // clang-format on
++        //  return endEffectorKinematicsPtr_->getPosition(targetTrajectories.getDesiredState(time))[leg] + feedback;
++        return endEffectorKinematicsPtr_->getPosition(targetTrajectories.getDesiredState(time))[leg] - R.transpose() *
++            offsetVector;
++    }
++} // namespace legged
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp.hyst_attempt b/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp.hyst_attempt
+new file mode 100644
+index 0000000..3b6b0bd
+--- /dev/null
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/ConvexRegionSelector.cpp.hyst_attempt
+@@ -0,0 +1,327 @@
++//
++// Created by biao on 3/21/25.
++//
++
++#include <iostream>
++#include <cstdlib>
++#include <cmath>
++#include <ocs2_quadruped_controller/perceptive/interface/ConvexRegionSelector.h>
++
++#include <ocs2_centroidal_model/AccessHelperFunctions.h>
++#include <ocs2_core/misc/Lookup.h>
++#include <ocs2_legged_robot/gait/MotionPhaseDefinition.h>
++
++#include <convex_plane_decomposition/ConvexRegionGrowing.h>
++
++
++namespace ocs2::legged_robot
++{
++
++    namespace
++    {
++    // ---- ETH foothold hysteresis (Grandia et al.) -----------------------------
++    // Ported from ocs2_perceptive_anymal SwingTrajectoryPlanner::filterFoothold:
++    //     |new - prev| < deadzone  ->  keep prev exactly
++    //     else                     ->  lambda*prev + (1-lambda)*new
++    // ETH defaults: previousFootholdFactor 0.333, previousFootholdDeadzone 0.05.
++    // This port had NO hysteresis: every replan re-projected the nominal foothold from
++    // scratch, so on a 15 cm stair tread the selected region could hop between adjacent
++    // treads replan-to-replan. MEASURED 2026-11-17 before this fix: identical configs
++    // gave end-x 21.9 m / 2.0 m / 1.1 m over three runs, and the discriminator was
++    // foothold containment (4% outside -> traverse, 31% -> fall).
++    // Overridable at runtime for sweeping: OCS2_FOOTHOLD_FACTOR / OCS2_FOOTHOLD_DEADZONE.
++    scalar_t footholdFactor()
++    {
++        static const scalar_t v = []
++        {
++            const char* e = std::getenv("OCS2_FOOTHOLD_FACTOR");
++            const scalar_t x = (e != nullptr) ? std::atof(e) : 0.333;
++            std::cerr << "[FP-HYST] previousFootholdFactor = " << x << std::endl;
++            return x;
++        }();
++        return v;
++    }
++    scalar_t footholdDeadzone()
++    {
++        static const scalar_t v = []
++        {
++            const char* e = std::getenv("OCS2_FOOTHOLD_DEADZONE");
++            const scalar_t x = (e != nullptr) ? std::atof(e) : 0.05;
++            std::cerr << "[FP-HYST] previousFootholdDeadzone = " << x << " m" << std::endl;
++            return x;
++        }();
++        return v;
++    }
++    vector3_t filterFoothold(const vector3_t& newFoothold,
++                                   const vector3_t& previousFoothold)
++    {
++        if ((newFoothold - previousFoothold).norm() < footholdDeadzone()) { return previousFoothold; }
++        const scalar_t lambda = footholdFactor();
++        return lambda * previousFoothold + (1.0 - lambda) * newFoothold;
++    }
++    } // namespace
++    ConvexRegionSelector::ConvexRegionSelector(CentroidalModelInfo info,
++                                               std::shared_ptr<convex_plane_decomposition::PlanarTerrain>
++                                               planarTerrainPtr,
++                                               const EndEffectorKinematics<scalar_t>& endEffectorKinematics,
++                                               size_t numVertices)
++        : info_(std::move(info)),
++          numVertices_(numVertices),
++          planarTerrainPtr_(std::move(planarTerrainPtr)),
++          endEffectorKinematicsPtr_(endEffectorKinematics.clone())
++    {
++    }
++
++    namespace
++    {
++        // `findIndexInTimeArray` returns a value in [0, timeEvents.size()], i.e. it CAN return
++        // one past the last phase when the queried time lies beyond the planned horizon -- which
++        // the MPC does at the horizon edge and before the first plan update. The three accessors
++        // below then indexed std::vector out of bounds (undefined behaviour, observed as a
++        // SIGSEGV in the MPC thread the moment the foot-placement constraint is enabled; it is
++        // why that constraint had been switched off).
++        // Clamping to the last valid phase is the correct behaviour here: the planner holds the
++        // final phase's region beyond the horizon anyway.
++        inline size_t clampPhaseIndex(size_t index, size_t size)
++        {
++            if (size == 0) { return 0; }
++            return index < size ? index : size - 1;
++        }
++    } // namespace
++
++    convex_plane_decomposition::PlanarTerrainProjection ConvexRegionSelector::getProjection(
++        size_t leg, scalar_t time) const
++    {
++        const auto& v = feetProjections_[leg];
++        if (v.empty()) { return {}; }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
++    }
++
++    convex_plane_decomposition::CgalPolygon2d ConvexRegionSelector::getConvexPolygon(size_t leg, scalar_t time) const
++    {
++        const auto& v = convexPolygons_[leg];
++        if (v.empty()) { return {}; }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
++    }
++
++    vector3_t ConvexRegionSelector::getNominalFootholds(size_t leg, scalar_t time) const
++    {
++        const auto& v = nominalFootholds_[leg];
++        if (v.empty()) { return vector3_t::Zero(); }
++        const auto index = clampPhaseIndex(lookup::findIndexInTimeArray(timeEvents_[leg], time), v.size());
++        return v[index];
++    }
++
++    void ConvexRegionSelector::update(const ModeSchedule& modeSchedule, scalar_t initTime, const vector_t& initState,
++                                      TargetTrajectories& targetTrajectories)
++    {
++        planarTerrain_ = *planarTerrainPtr_;
++        // Need copy storage it since PlanarTerrainProjection.regionPtr is a pointer
++        const auto& modeSequence = modeSchedule.modeSequence;
++        const auto& eventTimes = modeSchedule.eventTimes;
++        const auto contactFlagStocks = extractContactFlags(modeSequence);
++        const size_t numPhases = modeSequence.size();
++
++        // Find start and final index of time for legs
++        feet_array_t<std::vector<int>> startIndices;
++        feet_array_t<std::vector<int>> finalIndices;
++        for (size_t leg = 0; leg < info_.numThreeDofContacts; leg++)
++        {
++            startIndices[leg] = std::vector<int>(numPhases, 0);
++            finalIndices[leg] = std::vector<int>(numPhases, 0);
++            // find the startTime and finalTime indices for swing feet
++            for (size_t i = 0; i < numPhases; i++)
++            {
++                // skip if it is a stance leg
++                if (contactFlagStocks[leg][i])
++                {
++                    std::tie(startIndices[leg][i], finalIndices[leg][i]) = findIndex(i, contactFlagStocks[leg]);
++                }
++            }
++        }
++
++        for (size_t leg = 0; leg < info_.numThreeDofContacts; leg++)
++        {
++            // Keep the previous solve's footholds (and the times they belonged to) so the
++            // new nominal foothold can be filtered against the one chosen last time.
++            const auto prevProjections = feetProjections_[leg];
++            const auto prevMiddleTimes = middleTimes_[leg];
++
++            feetProjections_[leg].clear();
++            convexPolygons_[leg].clear();
++            nominalFootholds_[leg].clear();
++            feetProjections_[leg].resize(numPhases);
++            convexPolygons_[leg].resize(numPhases);
++            nominalFootholds_[leg].resize(numPhases);
++            middleTimes_[leg].clear();
++            initStandFinalTime_[leg] = 0;
++
++            scalar_t lastStandMiddleTime = NAN;
++            // Stand leg foot
++            for (size_t i = 0; i < numPhases; ++i)
++            {
++                if (contactFlagStocks[leg][i])
++                {
++                    const int standStartIndex = startIndices[leg][i];
++                    const int standFinalIndex = finalIndices[leg][i];
++                    const scalar_t standStartTime = eventTimes[standStartIndex];
++                    const scalar_t standFinalTime = eventTimes[standFinalIndex];
++                    const scalar_t standMiddleTime = standStartTime + (standFinalTime - standStartTime) / 2;
++
++                    if (!numerics::almost_eq(standMiddleTime, lastStandMiddleTime))
++                    {
++                        vector3_t footPos = getNominalFoothold(leg, standMiddleTime, initState, targetTrajectories);
++
++                        // Hysteresis: match this stance phase to the SAME phase in the previous
++                        // solve by its middle time (the schedule shifts every replan), and filter
++                        // the nominal foothold toward the one chosen then.
++                        {
++                            int best = -1;
++                            scalar_t bestDt = 0.12; // s; ~half a stance phase
++                            for (size_t k = 0; k < prevMiddleTimes.size() && k < prevProjections.size(); ++k)
++                            {
++                                const scalar_t dt = std::abs(prevMiddleTimes[k] - standMiddleTime);
++                                if (dt < bestDt && prevProjections[k].regionPtr != nullptr)
++                                {
++                                    bestDt = dt;
++                                    best = static_cast<int>(k);
++                                }
++                            }
++                            if (best >= 0)
++                            {
++                                footPos = filterFoothold(footPos, prevProjections[best].positionInWorld);
++                            }
++                        }
++                        auto penaltyFunction = [](const vector3_t& /*projectedPoint*/) { return 0.0; };
++                        // Skip if there is no planar region under this foothold (empty terrain, or the
++                        // foot projects outside every region): the returned regionPtr is null and
++                        // dereferencing it below is a SIGSEGV. Fall back to the previous projection.
++                        if (planarTerrain_.planarRegions.empty())
++                        {
++                            if (i > 0)
++                            {
++                                feetProjections_[leg][i] = feetProjections_[leg][i - 1];
++                                convexPolygons_[leg][i] = convexPolygons_[leg][i - 1];
++                                nominalFootholds_[leg][i] = nominalFootholds_[leg][i - 1];
++                            }
++                            continue;
++                        }
++                        const auto projection = getBestPlanarRegionAtPositionInWorld(
++                            footPos, planarTerrain_.planarRegions, penaltyFunction);
++                        if (projection.regionPtr == nullptr)
++                        {
++                            if (i > 0)
++                            {
++                                feetProjections_[leg][i] = feetProjections_[leg][i - 1];
++                                convexPolygons_[leg][i] = convexPolygons_[leg][i - 1];
++                                nominalFootholds_[leg][i] = nominalFootholds_[leg][i - 1];
++                            }
++                            continue;
++                        }
++                        scalar_t growthFactor = 1.05;
++                        const auto convexRegion = convex_plane_decomposition::growConvexPolygonInsideShape(
++                            projection.regionPtr->boundaryWithInset.boundary, projection.positionInTerrainFrame,
++                            numVertices_, growthFactor);
++
++                        feetProjections_[leg][i] = projection;
++                        convexPolygons_[leg][i] = convexRegion;
++                        nominalFootholds_[leg][i] = footPos;
++                        middleTimes_[leg].push_back(standMiddleTime);
++                    }
++                    else
++                    {
++                        feetProjections_[leg][i] = feetProjections_[leg][i - 1];
++                        convexPolygons_[leg][i] = convexPolygons_[leg][i - 1];
++                        nominalFootholds_[leg][i] = nominalFootholds_[leg][i - 1];
++                    }
++
++                    if (standStartTime < initTime && initTime < standFinalTime)
++                    {
++                        initStandFinalTime_[leg] = standFinalTime;
++                    }
++                }
++            }
++        }
++
++        for (size_t leg = 0; leg < info_.numThreeDofContacts; leg++)
++        {
++            timeEvents_[leg] = eventTimes;
++        }
++    }
++
++    feet_array_t<std::vector<bool>> ConvexRegionSelector::extractContactFlags(
++        const std::vector<size_t>& phaseIDsStock) const
++    {
++        const size_t numPhases = phaseIDsStock.size();
++
++        feet_array_t<std::vector<bool>> contactFlagStock;
++        std::fill(contactFlagStock.begin(), contactFlagStock.end(), std::vector<bool>(numPhases));
++
++        for (size_t i = 0; i < numPhases; i++)
++        {
++            const auto contactFlag = modeNumber2StanceLeg(phaseIDsStock[i]);
++            for (size_t j = 0; j < info_.numThreeDofContacts; j++)
++            {
++                contactFlagStock[j][i] = contactFlag[j];
++            }
++        }
++        return contactFlagStock;
++    }
++
++    std::pair<int, int> ConvexRegionSelector::findIndex(size_t index, const std::vector<bool>& contactFlagStock)
++    {
++        const size_t numPhases = contactFlagStock.size();
++
++        if (!contactFlagStock[index])
++        {
++            return {0, 0};
++        }
++
++        // find the starting time
++        int startTimesIndex = 0;
++        for (int ip = index - 1; ip >= 0; ip--)
++        {
++            if (!contactFlagStock[ip])
++            {
++                startTimesIndex = ip;
++                break;
++            }
++        }
++        // find the final time
++        int finalTimesIndex = numPhases - 2;
++        for (size_t ip = index + 1; ip < numPhases; ip++)
++        {
++            if (!contactFlagStock[ip])
++            {
++                finalTimesIndex = ip - 1;
++                break;
++            }
++        }
++        return {startTimesIndex, finalTimesIndex};
++    }
++
++    vector3_t ConvexRegionSelector::getNominalFoothold(size_t leg, scalar_t time, const vector_t& initState,
++                                                       TargetTrajectories& targetTrajectories)
++    {
++        scalar_t height = 0.4;
++
++        vector_t desiredState = targetTrajectories.getDesiredState(time);
++        vector3_t desiredVel = centroidal_model::getNormalizedMomentum(desiredState, info_).head(3);
++        vector3_t measuredVel = centroidal_model::getNormalizedMomentum(initState, info_).head(3);
++
++        auto feedback = (vector3_t() << (std::sqrt(height / 9.81) * (measuredVel - desiredVel)).head(2), 0).finished();
++        vector_t zyx = centroidal_model::getBasePose(desiredState, info_).tail(3);
++        scalar_t offset = tan(-zyx(1)) * height;
++        vector3_t offsetVector(offset * cos(-zyx(1)), 0, offset * sin(-zyx(1)));
++        matrix3_t R;
++        scalar_t z = zyx(0);
++        R << cos(z), -sin(z), 0, // clang-format off
++             sin(z), cos(z), 0,
++             0, 0, 1;  // clang-format on
++        //  return endEffectorKinematicsPtr_->getPosition(targetTrajectories.getDesiredState(time))[leg] + feedback;
++        return endEffectorKinematicsPtr_->getPosition(targetTrajectories.getDesiredState(time))[leg] - R.transpose() *
++            offsetVector;
++    }
++} // namespace legged
 diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp
-index a9ee2a2..baaf722 100644
+index a9ee2a2..acf01ab 100644
 --- a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp
 +++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp
-@@ -2,6 +2,7 @@
+@@ -2,9 +2,18 @@
  // Created by biao on 3/21/25.
  //
  
++// pinocchio headers must precede ocs2 headers (ocs2 forward-declares Model)
++#include <pinocchio/fwd.hpp>
++#include <pinocchio/multibody/model.hpp>
 +#include <cstdlib>
++#include <string>
++#include <iostream>
  #include <ocs2_core/misc/LoadData.h>
++#include <iostream>
  #include "ocs2_quadruped_controller/perceptive/constraint/FootCollisionConstraint.h"
  #include "ocs2_quadruped_controller/perceptive/constraint/SphereSdfConstraint.h"
-@@ -14,6 +15,8 @@
++#include "ocs2_quadruped_controller/perceptive/constraint/FootTrackingConstraint.h"
++#include <ocs2_core/penalties/penalties/QuadraticPenalty.h>
+ 
+ #include "ocs2_quadruped_controller/perceptive/interface/ConvexRegionSelector.h"
+ #include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedInterface.h"
+@@ -14,6 +23,8 @@
  #include <ocs2_centroidal_model/CentroidalModelPinocchioMapping.h>
  #include <ocs2_core/soft_constraint/StateSoftConstraint.h>
  #include <ocs2_pinocchio_interface/PinocchioEndEffectorKinematicsCppAd.h>
@@ -528,16 +1837,47 @@ index a9ee2a2..baaf722 100644
  
  #include <memory>
  
-@@ -60,36 +63,68 @@ namespace ocs2::legged_robot
+@@ -55,41 +66,125 @@ namespace ocs2::legged_robot
+ 
+         LeggedInterface::setupOptimalControlProblem(taskFile, urdfFile, referenceFile, verbose);
+ 
++        // THE BUG THAT MADE FOOT PLACEMENT UNUSABLE.
++        // `setupPreComputation()` was defined in this class but NEVER CALLED: the base
++        // `LeggedInterface::setupOptimalControlProblem` installs a plain
++        // `LeggedRobotPreComputation` and offers no virtual hook, so the perceptive
++        // override was dead code. `FootPlacementConstraint` then did
++        //     cast<PerceptiveLeggedPrecomputation>(preComp).getFootPlacementConParameters()[i]
++        // i.e. an UNCHECKED DOWNCAST of a base-class object -> garbage vector -> SIGSEGV
++        // inside SqpSolver::setupQuadraticSubproblem, the moment the activation gate first
++        // fired (trot). That is why the constraint had been switched off, and why
++        // `FootCollision` was unaffected: it reads the SDF directly and never touches this
++        // precomputation.
++        // Installing the perceptive precomputation AFTER the base setup overwrites it.
++        setupPreComputation(taskFile, urdfFile, referenceFile, verbose);
++
+         for (size_t i = 0; i < centroidal_model_info_.numThreeDofContacts; i++)
+         {
              const std::string& footName = modelSettings().contactNames3DoF[i];
              std::unique_ptr<EndEffectorKinematics<scalar_t>> eeKinematicsPtr = getEeKinematicsPtr({footName}, footName);
  
-+            // Soft, wide penalties: the ANYmal-tuned stiff barriers over-constrain the smaller Go2
-+            // and drag the base into a crouch on flat terrain. Weak mu + wide delta make these
-+            // gentle foothold guidance that does not fight the stance.
++            // Barrier weights taken from ETH's OWN perceptive-ANYmal config in this
++            // workspace (ocs2_perceptive_anymal/ocs2_anymal_mpc/config/c_series/task.info):
++            //     muFootPlacement 0.1    deltaFootPlacement 0.01
++            //     muSdf           2.5    deltaSdf           0.005
++            // The previous values here were mu=1e-3 (placement) and mu=1e-4 (SDF), i.e. 100x
++            // and 25000x weaker than published. With a barrier that weak the foothold
++            // constraint is dominated by the tracking costs and the optimizer leaves the
++            // convex region for free -- MEASURED 2026-11-17: 24.5% of footholds OUTSIDE the
++            // selected region, worst case 340 mm outside. That is why the perceptive layer
++            // looked "blind": the constraint was present and active but weighted into
++            // irrelevance. Restoring the published magnitudes is what makes it the
++            // Grandia et al. (2023) method rather than a decorative version of it.
++            //
++            // If this reintroduces the old base-crouch on flat ground, the correct lever is
++            // delta (how far from the boundary the barrier turns quadratic), not mu.
              std::unique_ptr<PenaltyBase> placementPenalty(
 -                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-2, 1e-4)));
-+                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-3, 1e-3)));
++                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(0.1, 0.01)));
              std::unique_ptr<PenaltyBase> collisionPenalty(
 -                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-2, 1e-3)));
 -
@@ -555,7 +1895,7 @@ index a9ee2a2..baaf722 100644
 -            problem_ptr_->stateSoftConstraintPtr->add(
 -                footName + "_footCollision",
 -                std::make_unique<StateSoftConstraint>(std::move(footCollisionConstraint), std::move(collisionPenalty)));
-+                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-4, 1e-2)));
++                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(2.5, 0.005)));
 +
 +            // Foothold-region constraints (FootPlacement on the convex regions + FootCollision on
 +            // the terrain SDF) are OFF by default. On the Go2 they over-constrain the plan and drag
@@ -575,8 +1915,18 @@ index a9ee2a2..baaf722 100644
 +            // builds no z-slices when the map is flat) dereferenced as data_[-1]; SignedDistanceField now
 +            // guards data_.empty() (returns maxDistance_ = "no obstacle"), so it is safe on flat and
 +            // active on the steps.
-+            const bool enablePlacement = false;
-+            const bool enableCollision = true;
++            // Grandia et al. 2023: the foothold is constrained to lie inside the
++            // selected convex region. This is the central perceptive constraint of
++            // the paper and was previously disabled, which made this controller NOT
++            // the published method -- it perceived terrain for swing height and foot
++            // clearance but never constrained WHERE it stepped. Re-enabled.
++            // Its activation gate is instrumented in PerceptiveLeggedReferenceManager
++            // so we have evidence of whether it fires, instead of the old assumption
++            // (code comment) that it never does.
++            const bool enablePlacement = (std::getenv("OCS2_FOOT_PLACEMENT") == nullptr)
++                                             || (std::string(std::getenv("OCS2_FOOT_PLACEMENT")) != "0");
++            const bool enableCollision = (std::getenv("OCS2_FOOT_COLLISION") == nullptr)
++                                             || (std::string(std::getenv("OCS2_FOOT_COLLISION")) != "0");
 +            if (enablePlacement)
 +            {
 +                std::unique_ptr<FootPlacementConstraint> footPlacementConstraint(
@@ -584,6 +1934,22 @@ index a9ee2a2..baaf722 100644
 +                problem_ptr_->stateSoftConstraintPtr->add(
 +                    footName + "_footPlacement",
 +                    std::make_unique<StateSoftConstraint>(std::move(footPlacementConstraint), std::move(placementPenalty)));
++            }
++            // FOOT-POSITION TRACKING COST (2026-11-18). FootPlacementConstraint only keeps
++            // the foot INSIDE the selected region; nothing commanded WHERE to step, because
++            // ocs2_legged_robot has no foot-position cost. Measured consequence on the cage
++            // staircase: 307 mm mean planned->actual error at touchdown against a 150 mm
++            // tread. This adds the ETH-equivalent tracking term (QuadraticPenalty so it is a
++            // cost, not a barrier). OCS2_FOOT_TRACK_MU=0 disables it.
++            if (footTrackingMu() > 0.0)
++            {
++                std::unique_ptr<PenaltyBase> trackPenalty(new QuadraticPenalty(footTrackingMu()));
++                std::unique_ptr<FootTrackingConstraint> footTrackingConstraint(
++                    new FootTrackingConstraint(*reference_manager_ptr_, *eeKinematicsPtr, i));
++                problem_ptr_->stateSoftConstraintPtr->add(
++                    footName + "_footTracking",
++                    std::make_unique<StateSoftConstraint>(std::move(footTrackingConstraint),
++                                                          std::move(trackPenalty)));
 +            }
 +            if (enableCollision)
 +            {
@@ -616,23 +1982,471 @@ index a9ee2a2..baaf722 100644
  
          CentroidalModelPinocchioMapping pinocchioMapping(centroidal_model_info_);
          auto sphereKinematicsPtr = std::make_unique<PinocchioSphereKinematics>(
+@@ -98,9 +193,27 @@ namespace ocs2::legged_robot
+         std::unique_ptr<SphereSdfConstraint> sphereSdfConstraint(
+             new SphereSdfConstraint(*sphereKinematicsPtr, signedDistanceFieldPtr_));
+ 
+-        //  std::unique_ptr<PenaltyBase> penalty(new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-3, 1e-3)));
+-        //  problem_ptr_->stateSoftConstraintPtr->add(
+-        //      "sdfConstraint", std::unique_ptr<StateCost>(new StateSoftConstraint(std::move(sphereSdfConstraint), std::move(penalty))));
++        // Body/sphere SDF collision (Grandia et al. 2023). This was constructed but
++        // never added to the problem, so the body-collision term of the paper was
++        // absent. Registered now as a soft constraint with a relaxed barrier,
++        // matching the other perceptive terms.
++        const bool enableBodySdf = (std::getenv("OCS2_BODY_SDF") != nullptr)
++                                       && (std::string(std::getenv("OCS2_BODY_SDF")) == "1");
++        if (enableBodySdf)
++        {
++            std::unique_ptr<PenaltyBase> sdfPenalty(
++                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-3, 1e-3)));
++            problem_ptr_->stateSoftConstraintPtr->add(
++                "sdfConstraint",
++                std::make_unique<StateSoftConstraint>(std::move(sphereSdfConstraint), std::move(sdfPenalty)));
++        }
++        const auto envOn = [](const char* k, bool dflt) {
++            const char* v = std::getenv(k);
++            return v == nullptr ? dflt : std::string(v) != "0";
++        };
++        std::cerr << "[PERCEPTIVE-CFG] footPlacement=" << envOn("OCS2_FOOT_PLACEMENT", true)
++                  << " footCollision=" << envOn("OCS2_FOOT_COLLISION", true)
++                  << " bodySdf=" << enableBodySdf << std::endl;
+     }
+ 
+     void PerceptiveLeggedInterface::setupReferenceManager(const std::string& taskFile, const std::string& /*urdfFile*/,
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp.bak_eth b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp.bak_eth
+new file mode 100644
+index 0000000..92f8d6f
+--- /dev/null
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedInterface.cpp.bak_eth
+@@ -0,0 +1,219 @@
++//
++// Created by biao on 3/21/25.
++//
++
++// pinocchio headers must precede ocs2 headers (ocs2 forward-declares Model)
++#include <pinocchio/fwd.hpp>
++#include <pinocchio/multibody/model.hpp>
++#include <cstdlib>
++#include <string>
++#include <iostream>
++#include <ocs2_core/misc/LoadData.h>
++#include <iostream>
++#include "ocs2_quadruped_controller/perceptive/constraint/FootCollisionConstraint.h"
++#include "ocs2_quadruped_controller/perceptive/constraint/SphereSdfConstraint.h"
++
++#include "ocs2_quadruped_controller/perceptive/interface/ConvexRegionSelector.h"
++#include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedInterface.h"
++#include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedPrecomputation.h"
++#include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedReferenceManager.h"
++
++#include <ocs2_centroidal_model/CentroidalModelPinocchioMapping.h>
++#include <ocs2_core/soft_constraint/StateSoftConstraint.h>
++#include <ocs2_pinocchio_interface/PinocchioEndEffectorKinematicsCppAd.h>
++#include <ocs2_pinocchio_interface/urdf.h>
++#include <pinocchio/multibody/joint/joint-free-flyer.hpp>
++
++#include <memory>
++
++namespace ocs2::legged_robot
++{
++    void PerceptiveLeggedInterface::setupOptimalControlProblem(const std::string& taskFile, const std::string& urdfFile,
++                                                               const std::string& referenceFile, bool verbose)
++    {
++        planarTerrainPtr_ = std::make_shared<convex_plane_decomposition::PlanarTerrain>();
++
++        double width{5.0}, height{5.0};
++        convex_plane_decomposition::PlanarRegion plannerRegion;
++        plannerRegion.transformPlaneToWorld.setIdentity();
++        plannerRegion.bbox2d = convex_plane_decomposition::CgalBbox2d(-height / 2, -width / 2, +height / 2, width / 2);
++        convex_plane_decomposition::CgalPolygonWithHoles2d boundary;
++        boundary.outer_boundary().push_back(convex_plane_decomposition::CgalPoint2d(+height / 2, +width / 2));
++        boundary.outer_boundary().push_back(convex_plane_decomposition::CgalPoint2d(-height / 2, +width / 2));
++        boundary.outer_boundary().push_back(convex_plane_decomposition::CgalPoint2d(-height / 2, -width / 2));
++        boundary.outer_boundary().push_back(convex_plane_decomposition::CgalPoint2d(+height / 2, -width / 2));
++        plannerRegion.boundaryWithInset.boundary = boundary;
++        convex_plane_decomposition::CgalPolygonWithHoles2d insets;
++        insets.outer_boundary().push_back(
++            convex_plane_decomposition::CgalPoint2d(+height / 2 - 0.01, +width / 2 - 0.01));
++        insets.outer_boundary().push_back(
++            convex_plane_decomposition::CgalPoint2d(-height / 2 + 0.01, +width / 2 - 0.01));
++        insets.outer_boundary().push_back(
++            convex_plane_decomposition::CgalPoint2d(-height / 2 + 0.01, -width / 2 + 0.01));
++        insets.outer_boundary().push_back(
++            convex_plane_decomposition::CgalPoint2d(+height / 2 - 0.01, -width / 2 + 0.01));
++        plannerRegion.boundaryWithInset.insets.push_back(insets);
++        planarTerrainPtr_->planarRegions.push_back(plannerRegion);
++
++        std::string layer = "elevation_before_postprocess";
++        planarTerrainPtr_->gridMap.setGeometry(grid_map::Length(5.0, 5.0), 0.03);
++        planarTerrainPtr_->gridMap.add(layer, 0);
++        planarTerrainPtr_->gridMap.add("smooth_planar", 0);
++        signedDistanceFieldPtr_ = std::make_shared<grid_map::SignedDistanceField>();
++        signedDistanceFieldPtr_->calculateSignedDistanceField(planarTerrainPtr_->gridMap, layer, 0.1);
++
++        LeggedInterface::setupOptimalControlProblem(taskFile, urdfFile, referenceFile, verbose);
++
++        // THE BUG THAT MADE FOOT PLACEMENT UNUSABLE.
++        // `setupPreComputation()` was defined in this class but NEVER CALLED: the base
++        // `LeggedInterface::setupOptimalControlProblem` installs a plain
++        // `LeggedRobotPreComputation` and offers no virtual hook, so the perceptive
++        // override was dead code. `FootPlacementConstraint` then did
++        //     cast<PerceptiveLeggedPrecomputation>(preComp).getFootPlacementConParameters()[i]
++        // i.e. an UNCHECKED DOWNCAST of a base-class object -> garbage vector -> SIGSEGV
++        // inside SqpSolver::setupQuadraticSubproblem, the moment the activation gate first
++        // fired (trot). That is why the constraint had been switched off, and why
++        // `FootCollision` was unaffected: it reads the SDF directly and never touches this
++        // precomputation.
++        // Installing the perceptive precomputation AFTER the base setup overwrites it.
++        setupPreComputation(taskFile, urdfFile, referenceFile, verbose);
++
++        for (size_t i = 0; i < centroidal_model_info_.numThreeDofContacts; i++)
++        {
++            const std::string& footName = modelSettings().contactNames3DoF[i];
++            std::unique_ptr<EndEffectorKinematics<scalar_t>> eeKinematicsPtr = getEeKinematicsPtr({footName}, footName);
++
++            // Soft, wide penalties: the ANYmal-tuned stiff barriers over-constrain the smaller Go2
++            // and drag the base into a crouch on flat terrain. Weak mu + wide delta make these
++            // gentle foothold guidance that does not fight the stance.
++            std::unique_ptr<PenaltyBase> placementPenalty(
++                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-3, 1e-3)));
++            std::unique_ptr<PenaltyBase> collisionPenalty(
++                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-4, 1e-2)));
++
++            // Foothold-region constraints (FootPlacement on the convex regions + FootCollision on
++            // the terrain SDF) are OFF by default. On the Go2 they over-constrain the plan and drag
++            // the base into a crouch even at very soft penalties -> the constraint VALUE is large
++            // (a structural issue in the polygon/precomputation port, not penalty stiffness). With
++            // them off the perceptive controller stands and trots, still adapting base height/pitch
++            // to the terrain elevation (the main perceptive benefit) via the reference manager.
++            // Set ENABLE_FOOT_PLACEMENT=1 to experiment with the foothold constraints.
++            // Foothold-region constraints (FootPlacement on the convex regions + FootCollision on
++            // the terrain SDF). NOTE: env vars do NOT propagate through ros2 launch to the node, so
++            // these are compile-time bools (toggle here + rebuild). Enabling them does NOT crouch the
++            // Go2 (earlier finding was a stale-sim artifact); the open issue is that the constraint's
++            // activation gate (getFootPlacementFlags) currently never fires, so it is a no-op.
++            // FootPlacement stays OFF (its activation gate never fires -> inert, and it over-constrains).
++            // FootCollision is back ON: it keeps swing feet above the terrain SDF (helps clear steps
++            // when climbing). Its old SIGSEGV was an EMPTY SDF on flat ground (calculateSignedDistanceField
++            // builds no z-slices when the map is flat) dereferenced as data_[-1]; SignedDistanceField now
++            // guards data_.empty() (returns maxDistance_ = "no obstacle"), so it is safe on flat and
++            // active on the steps.
++            // Grandia et al. 2023: the foothold is constrained to lie inside the
++            // selected convex region. This is the central perceptive constraint of
++            // the paper and was previously disabled, which made this controller NOT
++            // the published method -- it perceived terrain for swing height and foot
++            // clearance but never constrained WHERE it stepped. Re-enabled.
++            // Its activation gate is instrumented in PerceptiveLeggedReferenceManager
++            // so we have evidence of whether it fires, instead of the old assumption
++            // (code comment) that it never does.
++            const bool enablePlacement = (std::getenv("OCS2_FOOT_PLACEMENT") == nullptr)
++                                             || (std::string(std::getenv("OCS2_FOOT_PLACEMENT")) != "0");
++            const bool enableCollision = (std::getenv("OCS2_FOOT_COLLISION") == nullptr)
++                                             || (std::string(std::getenv("OCS2_FOOT_COLLISION")) != "0");
++            if (enablePlacement)
++            {
++                std::unique_ptr<FootPlacementConstraint> footPlacementConstraint(
++                    new FootPlacementConstraint(*reference_manager_ptr_, *eeKinematicsPtr, i, numVertices_));
++                problem_ptr_->stateSoftConstraintPtr->add(
++                    footName + "_footPlacement",
++                    std::make_unique<StateSoftConstraint>(std::move(footPlacementConstraint), std::move(placementPenalty)));
++            }
++            if (enableCollision)
++            {
++                std::unique_ptr<FootCollisionConstraint> footCollisionConstraint(
++                    new FootCollisionConstraint(*reference_manager_ptr_, *eeKinematicsPtr, signedDistanceFieldPtr_, i,
++                                                0.03));
++                problem_ptr_->stateSoftConstraintPtr->add(
++                    footName + "_footCollision",
++                    std::make_unique<StateSoftConstraint>(std::move(footCollisionConstraint), std::move(collisionPenalty)));
++            }
++        }
++
++        // For collision avoidance
++        scalar_t thighExcess = 0.025;
++        scalar_t calfExcess = 0.02;
++
++        // Go2 calf link names (upstream had ANYmal LF/RF/LH/RH; the Go2 uses FL/FR/RL/RR).
++        std::vector<std::string> collisionLinks = {"FL_calf", "FR_calf", "RL_calf", "RR_calf"};
++        const std::vector<scalar_t>& maxExcesses = {calfExcess, calfExcess, calfExcess, calfExcess};
++
++        // The base pinocchio_interface_ptr_ was built without storing the URDF source, so the
++        // sphere/geometry model cannot be rebuilt from it. Build a dedicated interface from the
++        // URDF file (with a free-flyer root to match the centroidal state) which stores the XML.
++        PinocchioInterface spherePinocchioInterface =
++            getPinocchioInterfaceFromUrdfFile(urdfFile, pinocchio::JointModelFreeFlyer());
++        pinocchioSphereInterfacePtr_ = std::make_shared<PinocchioSphereInterface>(
++            spherePinocchioInterface, collisionLinks, maxExcesses, 0.6);
++
++        CentroidalModelPinocchioMapping pinocchioMapping(centroidal_model_info_);
++        auto sphereKinematicsPtr = std::make_unique<PinocchioSphereKinematics>(
++            *pinocchioSphereInterfacePtr_, pinocchioMapping);
++
++        std::unique_ptr<SphereSdfConstraint> sphereSdfConstraint(
++            new SphereSdfConstraint(*sphereKinematicsPtr, signedDistanceFieldPtr_));
++
++        // Body/sphere SDF collision (Grandia et al. 2023). This was constructed but
++        // never added to the problem, so the body-collision term of the paper was
++        // absent. Registered now as a soft constraint with a relaxed barrier,
++        // matching the other perceptive terms.
++        const bool enableBodySdf = (std::getenv("OCS2_BODY_SDF") != nullptr)
++                                       && (std::string(std::getenv("OCS2_BODY_SDF")) == "1");
++        if (enableBodySdf)
++        {
++            std::unique_ptr<PenaltyBase> sdfPenalty(
++                new RelaxedBarrierPenalty(RelaxedBarrierPenalty::Config(1e-3, 1e-3)));
++            problem_ptr_->stateSoftConstraintPtr->add(
++                "sdfConstraint",
++                std::make_unique<StateSoftConstraint>(std::move(sphereSdfConstraint), std::move(sdfPenalty)));
++        }
++        const auto envOn = [](const char* k, bool dflt) {
++            const char* v = std::getenv(k);
++            return v == nullptr ? dflt : std::string(v) != "0";
++        };
++        std::cerr << "[PERCEPTIVE-CFG] footPlacement=" << envOn("OCS2_FOOT_PLACEMENT", true)
++                  << " footCollision=" << envOn("OCS2_FOOT_COLLISION", true)
++                  << " bodySdf=" << enableBodySdf << std::endl;
++    }
++
++    void PerceptiveLeggedInterface::setupReferenceManager(const std::string& taskFile, const std::string& /*urdfFile*/,
++                                                          const std::string& referenceFile, bool verbose)
++    {
++        auto swingTrajectoryPlanner =
++            std::make_unique<SwingTrajectoryPlanner>(
++                loadSwingTrajectorySettings(taskFile, "swing_trajectory_config", verbose), 4);
++
++        std::unique_ptr<EndEffectorKinematics<scalar_t>> eeKinematicsPtr = getEeKinematicsPtr(
++            {model_settings_.contactNames3DoF}, "ALL_FOOT");
++        auto convexRegionSelector =
++            std::make_unique<ConvexRegionSelector>(centroidal_model_info_, planarTerrainPtr_, *eeKinematicsPtr,
++                                                   numVertices_);
++
++        scalar_t comHeight = 0;
++        loadData::loadCppDataType(referenceFile, "comHeight", comHeight);
++        reference_manager_ptr_.reset(new PerceptiveLeggedReferenceManager(
++            centroidal_model_info_, loadGaitSchedule(referenceFile, verbose),
++            std::move(swingTrajectoryPlanner), std::move(convexRegionSelector),
++            *eeKinematicsPtr, comHeight));
++    }
++
++    void PerceptiveLeggedInterface::setupPreComputation(const std::string& /*taskFile*/,
++                                                        const std::string& /*urdfFile*/,
++                                                        const std::string& /*referenceFile*/, bool /*verbose*/)
++    {
++        problem_ptr_->preComputationPtr = std::make_unique<PerceptiveLeggedPrecomputation>(
++            *pinocchio_interface_ptr_, centroidal_model_info_, *reference_manager_ptr_->getSwingTrajectoryPlanner(),
++            model_settings_,
++            *dynamic_cast<PerceptiveLeggedReferenceManager&>(*reference_manager_ptr_).getConvexRegionSelectorPtr());
++    }
++} // namespace legged
 diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp
-index 8e6c520..ed59892 100644
+index 8e6c520..0e8644e 100644
 --- a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp
 +++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp
-@@ -4,6 +4,7 @@
+@@ -2,8 +2,36 @@
+ // Created by biao on 3/21/25.
+ //
  
++#include <algorithm>
++#include <iostream>
++#include <cstdlib>
++#include <cmath>
  #include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedPrecomputation.h"
  
++
++
++namespace
++{
++    // Foothold inset margin [m]. OCS2_FOOTHOLD_MARGIN overrides it (read once).
++    ocs2::scalar_t footholdMargin()
++    {
++        static const ocs2::scalar_t m = []
++        {
++            const char* e = std::getenv("OCS2_FOOTHOLD_MARGIN");
++            const ocs2::scalar_t v = (e != nullptr) ? std::atof(e) : 0.04;
++            std::cerr << "[FP-INSET] foothold margin = " << v << " m" << std::endl;
++            return v;
++        }();
++        return m;
++    }
++} // namespace
++
++namespace ocs2::legged_robot
++{
++    // Exposed so FootPlacementConstraint can report clearance relative to the REAL edge.
++    scalar_t footholdMarginUsed() { return footholdMargin(); }
++}
 +
  namespace ocs2::legged_robot
  {
      PerceptiveLeggedPrecomputation::PerceptiveLeggedPrecomputation(PinocchioInterface pinocchioInterface,
+@@ -91,6 +119,50 @@ namespace ocs2::legged_robot
+             }
+         }
+ 
++        // ---- FOOTHOLD INSET (2026-11-17, user request) ----------------------------
++        // Grandia et al. constrain the foothold INSIDE the selected convex region, but
++        // with a zero margin the optimum sits ON the boundary: the foot is placed right
++        // at the edge of a stair tread, where a few mm of tracking error drops it off.
++        // Require the foothold to lie FOOTHOLD_MARGIN inside instead.
++        //
++        // For the half-space form  A_i . p + B_i >= 0  the signed distance from p to
++        // edge i is (A_i . p + B_i)/||A_i||  (here ||A_i|| == |edge_i| by construction,
++        // since A_i = [b.y-a.y, a.x-b.x]). So "at least m inside" is
++        //     A_i . p + B_i - m*||A_i|| >= 0   =>   B_i -= m*||A_i||.
++        // This is applied in the PLANE frame, where the polygon lives, so m is measured
++        // along the terrain surface (what "4 cm inside the region" means physically).
++        //
++        // GUARD: shrinking every edge of a SMALL region by m can empty it, turning the
++        // constraint infeasible. A convex polygon's inradius is >= 2*Area/Perimeter, so
++        // cap the margin at 0.8 of that and keep a non-empty feasible set. Stair treads
++        // here are 0.15-0.20 m deep, so the full 4 cm applies on the treads and is only
++        // reduced on small decomposition fragments.
++        {
++            const scalar_t m_req = footholdMargin();
++            if (m_req > 0.0 && numVertices >= 3)
++            {
++                scalar_t perim = 0.0;
++                for (size_t i = 0; i < numVertices; i++)
++                {
++                    const size_t j = (i + 1 == numVertices) ? 0 : i + 1;
++                    const auto va = polygon.vertex(i);
++                    const auto vb = polygon.vertex(j);
++                    perim += std::hypot(CGAL::to_double(vb.x()) - CGAL::to_double(va.x()),
++                                        CGAL::to_double(vb.y()) - CGAL::to_double(va.y()));
++                }
++                const scalar_t area = std::abs(CGAL::to_double(polygon.area()));
++                const scalar_t inradius = (perim > 1e-9) ? (2.0 * area / perim) : 0.0;
++                const scalar_t m = std::min(m_req, 0.8 * inradius);
++                if (m > 0.0)
++                {
++                    for (size_t i = 0; i < numVertices; i++)
++                    {
++                        polytopeB(i) -= m * polytopeA.row(i).norm();
++                    }
++                }
++            }
++        }
++
+         return {polytopeA, polytopeB};
+     }
+ } // namespace legged
+diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp.bak_inset b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp.bak_inset
+new file mode 100644
+index 0000000..ed59892
+--- /dev/null
++++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedPrecomputation.cpp.bak_inset
+@@ -0,0 +1,97 @@
++//
++// Created by biao on 3/21/25.
++//
++
++#include "ocs2_quadruped_controller/perceptive/interface/PerceptiveLeggedPrecomputation.h"
++
++
++namespace ocs2::legged_robot
++{
++    PerceptiveLeggedPrecomputation::PerceptiveLeggedPrecomputation(PinocchioInterface pinocchioInterface,
++                                                                   const CentroidalModelInfo& info,
++                                                                   const SwingTrajectoryPlanner& swingTrajectoryPlanner,
++                                                                   ModelSettings settings,
++                                                                   const ConvexRegionSelector& convexRegionSelector)
++        : LeggedRobotPreComputation(std::move(pinocchioInterface), info, swingTrajectoryPlanner, std::move(settings)),
++          convexRegionSelectorPtr_(&convexRegionSelector)
++    {
++        footPlacementConParameters_.resize(info.numThreeDofContacts);
++    }
++
++    PerceptiveLeggedPrecomputation::PerceptiveLeggedPrecomputation(const PerceptiveLeggedPrecomputation& rhs)
++        : LeggedRobotPreComputation(rhs), convexRegionSelectorPtr_(rhs.convexRegionSelectorPtr_)
++    {
++        footPlacementConParameters_.resize(rhs.footPlacementConParameters_.size());
++    }
++
++    void PerceptiveLeggedPrecomputation::request(RequestSet request, scalar_t t, const vector_t& x, const vector_t& u)
++    {
++        if (!request.containsAny(Request::Cost + Request::Constraint + Request::SoftConstraint))
++        {
++            return;
++        }
++        LeggedRobotPreComputation::request(request, t, x, u);
++
++        if (request.contains(Request::Constraint))
++        {
++            for (size_t i = 0; i < footPlacementConParameters_.size(); i++)
++            {
++                FootPlacementConstraint::Parameter params;
++
++                auto projection = convexRegionSelectorPtr_->getProjection(i, t);
++                if (projection.regionPtr == nullptr)
++                {
++                    // Swing leg
++                    continue;
++                }
++
++                matrix_t polytopeA;
++                vector_t polytopeB;
++                std::tie(polytopeA, polytopeB) = getPolygonConstraint(convexRegionSelectorPtr_->getConvexPolygon(i, t));
++                matrix_t p = (matrix_t(2, 3) << // clang-format off
++                        1, 0, 0,
++                        0, 1, 0).finished();  // clang-format on
++                params.a = polytopeA * p * projection.regionPtr->transformPlaneToWorld.inverse().linear();
++                params.b = polytopeB + polytopeA * projection.regionPtr->transformPlaneToWorld.inverse().translation().
++                                                              head(2);
++
++                footPlacementConParameters_[i] = params;
++            }
++        }
++    }
++
++    std::pair<matrix_t, vector_t> PerceptiveLeggedPrecomputation::getPolygonConstraint(
++        const convex_plane_decomposition::CgalPolygon2d& polygon) const
++    {
++        size_t numVertices = polygon.size();
++        matrix_t polytopeA = matrix_t::Zero(numVertices, 2);
++        vector_t polytopeB = vector_t::Zero(numVertices);
++
++        for (size_t i = 0; i < numVertices; i++)
++        {
++            size_t j = i + 1;
++            if (j == numVertices)
++            {
++                j = 0;
++            }
++            size_t k = j + 1;
++            if (k == numVertices)
++            {
++                k = 0;
++            }
++            const auto point_a = polygon.vertex(i);
++            const auto point_b = polygon.vertex(j);
++            const auto point_c = polygon.vertex(k);
++
++            polytopeA.row(i) << point_b.y() - point_a.y(), point_a.x() - point_b.x();
++            polytopeB(i) = point_a.y() * point_b.x() - point_a.x() * point_b.y();
++            if (polytopeA.row(i) * (vector_t(2) << point_c.x(), point_c.y()).finished() + polytopeB(i) < 0)
++            {
++                polytopeA.row(i) *= -1;
++                polytopeB(i) *= -1;
++            }
++        }
++
++        return {polytopeA, polytopeB};
++    }
++} // namespace legged
 diff --git a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedReferenceManager.cpp b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedReferenceManager.cpp
-index 78a26a0..f56f04f 100644
+index 78a26a0..9bace22 100644
 --- a/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedReferenceManager.cpp
 +++ b/controllers/ocs2_quadruped_controller/src/perceptive/interface/PerceptiveLeggedReferenceManager.cpp
-@@ -34,6 +34,20 @@ namespace ocs2::legged_robot
+@@ -2,6 +2,8 @@
+ // Created by biao on 3/21/25.
+ //
+ 
++#include <iostream>
++#include <atomic>
+ #include <utility>
+ #include <ocs2_core/misc/Lookup.h>
+ #include <ocs2_centroidal_model/AccessHelperFunctions.h>
+@@ -34,6 +36,20 @@ namespace ocs2::legged_robot
          const auto timeHorizon = finalTime - initTime;
          modeSchedule = getGaitSchedule()->getModeSchedule(initTime - timeHorizon, finalTime + timeHorizon);
  
@@ -653,7 +2467,7 @@ index 78a26a0..f56f04f 100644
          TargetTrajectories newTargetTrajectories;
          int nodeNum = 11;
          for (size_t i = 0; i < nodeNum; ++i)
-@@ -47,6 +61,23 @@ namespace ocs2::legged_robot
+@@ -47,6 +63,23 @@ namespace ocs2::legged_robot
  
              // Base Orientation
              scalar_t step = 0.3;
@@ -677,19 +2491,838 @@ index 78a26a0..f56f04f 100644
              grid_map::Vector3 normalVector;
              normalVector(0) = (map.atPosition("smooth_planar", pos + grid_map::Position(-step, 0)) -
                      map.atPosition("smooth_planar", pos + grid_map::Position(step, 0))) /
+@@ -201,6 +234,21 @@ namespace ocs2::legged_robot
+         {
+             flag[i] = getContactFlags(time)[i] && time >= finalTime[i];
+         }
++        // The foot-placement constraint was previously disabled on the assumption
++        // that this gate never fires. Report the first time it does (or does not),
++        // so that claim rests on evidence rather than on a code comment.
++        {
++            static std::atomic<bool> everFired{false};
++            static std::atomic<long> calls{0};
++            const bool any = flag[0] || flag[1] || flag[2] || flag[3];
++            const long n = ++calls;
++            if (any && !everFired.exchange(true))
++            {
++                std::cerr << "[FP-GATE] FIRED first at t=" << time << " after " << n
++                          << " queries (flags " << flag[0] << flag[1] << flag[2] << flag[3] << ")"
++                          << std::endl;
++            }
++        }
+         return flag;
+     }
+ } // namespace legged
+diff --git a/descriptions/unitree/go2_description/config/ocs2/gait.info.bak_stairs b/descriptions/unitree/go2_description/config/ocs2/gait.info.bak_stairs
+new file mode 100644
+index 0000000..6ea163b
+--- /dev/null
++++ b/descriptions/unitree/go2_description/config/ocs2/gait.info.bak_stairs
+@@ -0,0 +1,255 @@
++list
++{
++  [0] stance
++  [1] trot
++  [2] standing_trot
++  [3] flying_trot
++  [4] pace
++  [5] standing_pace
++  [6] dynamic_walk
++  [7] static_walk
++  [8] amble
++  [9] lindyhop
++  [10] skipping
++  [11] pawup
++}
++
++stance
++ {
++   modeSequence
++   {
++     [0]     STANCE
++   }
++   switchingTimes
++   {
++     [0]     0.0
++     [1]     0.5
++   }
++}
++
++trot
++ {
++   modeSequence
++   {
++     [0]     LF_RH
++     [1]     RF_LH
++   }
++   switchingTimes
++   {
++     [0]     0.0
++     [1]     0.3
++     [2]     0.6
++   }
++}
++
++standing_trot
++{
++  modeSequence
++  {
++    [0]     LF_RH
++    [1]     STANCE
++    [2]     RF_LH
++    [3]     STANCE
++  }
++  switchingTimes
++  {
++    [0]     0.00
++    [1]     0.25
++    [2]     0.3
++    [3]     0.55
++    [4]     0.6
++  }
++}
++
++flying_trot
++{
++  modeSequence
++  {
++    [0]     LF_RH
++    [1]     FLY
++    [2]     RF_LH
++    [3]     FLY
++  }
++  switchingTimes
++  {
++    [0]     0.00
++    [1]     0.15
++    [2]     0.2
++    [3]     0.35
++    [4]     0.4
++  }
++}
++
++pace
++{
++  modeSequence
++  {
++    [0]     LF_LH
++    [1]     FLY
++    [2]     RF_RH
++    [3]     FLY
++  }
++  switchingTimes
++  {
++    [0]     0.0
++    [1]     0.28
++    [2]     0.30
++    [3]     0.58
++    [4]     0.60
++  }
++}
++
++standing_pace
++{
++  modeSequence
++  {
++    [0]     LF_LH
++    [1]     STANCE
++    [2]     RF_RH
++    [3]     STANCE
++  }
++  switchingTimes
++  {
++    [0]     0.0
++    [1]     0.30
++    [2]     0.35
++    [3]     0.65
++    [4]     0.70
++  }
++}
++
++dynamic_walk
++{
++  modeSequence
++  {
++    [0]     LF_RF_RH
++    [1]     RF_RH
++    [2]     RF_LH_RH
++    [3]     LF_RF_LH
++    [4]     LF_LH
++    [5]     LF_LH_RH
++  }
++  switchingTimes
++  {
++    [0]     0.0
++    [1]     0.2
++    [2]     0.3
++    [3]     0.5
++    [4]     0.7
++    [5]     0.8
++    [6]     1.0
++  }
++}
++
++static_walk
++{
++  modeSequence
++  {
++    [0]     LF_RF_RH
++    [1]     RF_LH_RH
++    [2]     LF_RF_LH
++    [3]     LF_LH_RH
++  }
++  switchingTimes
++  {
++    [0]     0.0
++    [1]     0.3
++    [2]     0.6
++    [3]     0.9
++    [4]     1.2
++  }
++}
++
++amble
++{
++  modeSequence
++  {
++    [0]     RF_LH
++    [1]     LF_LH
++    [2]     LF_RH
++    [3]     RF_RH
++  }
++  switchingTimes
++  {
++    [0]     0.0
++    [1]     0.15
++    [2]     0.40
++    [3]     0.55
++    [4]     0.80
++  }
++}
++
++lindyhop
++{
++  modeSequence
++  {
++    [0]     LF_RH
++    [1]     STANCE
++    [2]     RF_LH
++    [3]     STANCE
++    [4]     LF_LH
++    [5]     RF_RH
++    [6]     LF_LH
++    [7]     STANCE
++    [8]     RF_RH
++    [9]     LF_LH
++    [10]     RF_RH
++    [11]     STANCE
++  }
++  switchingTimes
++  {
++    [0]     0.00 ; Step 1
++    [1]     0.35 ; Stance
++    [2]     0.45 ; Step 2
++    [3]     0.80 ; Stance
++    [4]     0.90  ; Tripple step
++    [5]     1.125 ;
++    [6]     1.35  ;
++    [7]     1.70  ; Stance
++    [8]     1.80  ; Tripple step
++    [9]     2.025 ;
++    [10]    2.25  ;
++    [11]    2.60  ; Stance
++    [12]    2.70  ;
++  }
++}
++
++skipping
++{
++  modeSequence
++  {
++    [0]     LF_RH
++    [1]     FLY
++    [2]     LF_RH
++    [3]     FLY
++    [4]     RF_LH
++    [5]     FLY
++    [6]     RF_LH
++    [7]     FLY
++  }
++  switchingTimes
++  {
++    [0]     0.00
++    [1]     0.27
++    [2]     0.30
++    [3]     0.57
++    [4]     0.60
++    [5]     0.87
++    [6]     0.90
++    [7]     1.17
++    [8]     1.20
++  }
++}
++
++pawup
++{
++   modeSequence
++   {
++     [0]     RF_LH_RH
++   }
++   switchingTimes
++   {
++     [0]     0.0
++     [1]     2.0
++   }
++}
 diff --git a/descriptions/unitree/go2_description/config/ocs2/task.info b/descriptions/unitree/go2_description/config/ocs2/task.info
-index 6389206..4745aee 100644
+index 6389206..6621ca3 100644
 --- a/descriptions/unitree/go2_description/config/ocs2/task.info
 +++ b/descriptions/unitree/go2_description/config/ocs2/task.info
-@@ -19,7 +19,7 @@ swing_trajectory_config
+@@ -17,16 +17,18 @@ model_settings
+ 
+ swing_trajectory_config
  {
-   liftOffVelocity               0.05
-   touchDownVelocity            -0.1
+-  liftOffVelocity               0.05
+-  touchDownVelocity            -0.1
 -  swingHeight                   0.08
-+  swingHeight                   0.15
++  liftOffVelocity               0.2
++  touchDownVelocity            -0.4
++  swingHeight                   0.12
    swingTimeScale                0.15
  }
  
+ ; Multiple_Shooting SQP settings
+ sqp
+ {
+-  nThreads                              3
++  nThreads                              3    ; 4 (ETH) measured 0/4 -- thread
++                                             ; contention on a clock-limited CPU;
++                                             ; every traverse so far used 3
+   dt                                    0.015
+   sqpIteration                          1
+   deltaTol                              1e-4
+@@ -38,7 +40,7 @@ sqp
+   printSolverStatistics                 true
+   printSolverStatus                     false
+   printLinesearch                       false
+-  useFeedbackPolicy                     false
++  useFeedbackPolicy                     false  ; true needs a feedback-aware MRT
+   integratorType                        RK2
+   threadPriority                        60
+ }
+@@ -62,8 +64,8 @@ mpc
+ 
+   debugPrint                      false
+ 
+-  mpcDesiredFrequency             100  ; [Hz]
+-  mrtDesiredFrequency             1000 ; [Hz] Useless
++  mpcDesiredFrequency             100  ; [Hz] 20 (ETH) measured 0/4 -- no feedback policy here
++  mrtDesiredFrequency             1000 ; [Hz]
+ }
+ 
+ initialState
+diff --git a/descriptions/unitree/go2_description/config/ocs2/task.info.bak_mpcfreq b/descriptions/unitree/go2_description/config/ocs2/task.info.bak_mpcfreq
+new file mode 100644
+index 0000000..94000db
+--- /dev/null
++++ b/descriptions/unitree/go2_description/config/ocs2/task.info.bak_mpcfreq
+@@ -0,0 +1,245 @@
++centroidalModelType             0      // 0: FullCentroidalDynamics, 1: Single Rigid Body Dynamics
++
++legged_robot_interface
++{
++  verbose                               false  // show the loaded parameters
++}
++
++model_settings
++{
++  positionErrorGain             0.0
++  phaseTransitionStanceTime     0.1
++
++  verboseCppAd                  true
++  recompileLibrariesCppAd       false
++  modelFolderCppAd              ocs2_cpp_ad/go2
++}
++
++swing_trajectory_config
++{
++  liftOffVelocity               0.2
++  touchDownVelocity            -0.4
++  swingHeight                   0.12
++  swingTimeScale                0.15
++}
++
++; Multiple_Shooting SQP settings
++sqp
++{
++  nThreads                              3
++  dt                                    0.015
++  sqpIteration                          1
++  deltaTol                              1e-4
++  g_max                                 1e-2
++  g_min                                 1e-6
++  inequalityConstraintMu                0.1
++  inequalityConstraintDelta             5.0
++  projectStateInputEqualityConstraints  true
++  printSolverStatistics                 true
++  printSolverStatus                     false
++  printLinesearch                       false
++  useFeedbackPolicy                     false
++  integratorType                        RK2
++  threadPriority                        60
++}
++
++; Rollout settings
++rollout
++{
++  AbsTolODE                       1e-5
++  RelTolODE                       1e-3
++  timeStep                        0.015
++  integratorType                  ODE45
++  maxNumStepsPerSecond            10000
++  checkNumericalStability         false
++}
++
++mpc
++{
++  timeHorizon                     1.0  ; [s]
++  solutionTimeWindow              -1   ; maximum [s]
++  coldStart                       false
++
++  debugPrint                      false
++
++  mpcDesiredFrequency             100  ; [Hz]
++  mrtDesiredFrequency             1000 ; [Hz] Useless
++}
++
++initialState
++{
++   ;; Normalized Centroidal Momentum: [linear, angular] ;;
++   (0,0)  0.0     ; vcom_x
++   (1,0)  0.0     ; vcom_y
++   (2,0)  0.0     ; vcom_z
++   (3,0)  0.0     ; L_x / robotMass
++   (4,0)  0.0     ; L_y / robotMass
++   (5,0)  0.0     ; L_z / robotMass
++
++   ;; Base Pose: [position, orientation] ;;
++   (6,0)  0.0     ; p_base_x
++   (7,0)  0.0     ; p_base_y
++   (8,0)  0.35     ; p_base_z
++   (9,0)  0.0     ; theta_base_z
++   (10,0) 0.0     ; theta_base_y
++   (11,0) 0.0     ; theta_base_x
++
++   ;; Leg Joint Positions: [FL, RL, FR, RR] ;;
++   (12,0) -0.0   ; FL_hip_joint
++   (13,0)  0.72   ; FL_thigh_joint
++   (14,0) -1.44   ; FL_calf_joint
++   (15,0) -0.0   ; RL_hip_joint
++   (16,0)  0.72   ; RL_thigh_joint
++   (17,0) -1.44   ; RL_calf_joint
++   (18,0)  0.0   ; FR_hip_joint
++   (19,0)  0.72   ; FR_thigh_joint
++   (20,0) -1.44   ; FR_calf_joint
++   (21,0)  0.0   ; RR_hip_joint
++   (22,0)  0.72   ; RR_thigh_joint
++   (23,0) -1.44   ; RR_calf_joint
++}
++
++; standard state weight matrix
++Q
++{
++  scaling 1e+0
++
++  ;; Normalized Centroidal Momentum: [linear, angular] ;;
++  (0,0)   15.0     ; vcom_x
++  (1,1)   15.0     ; vcom_y
++  (2,2)   100.0    ; vcom_z
++  (3,3)   10.0     ; L_x / robotMass
++  (4,4)   30.0     ; L_y / robotMass
++  (5,5)   30.0     ; L_z / robotMass
++
++  ;; Base Pose: [position, orientation] ;;
++  (6,6)   1000.0   ; p_base_x
++  (7,7)   1000.0   ; p_base_y
++  (8,8)   1500.0   ; p_base_z
++  (9,9)   100.0    ; theta_base_z
++  (10,10) 300.0    ; theta_base_y
++  (11,11) 300.0    ; theta_base_x
++
++  ;; Leg Joint Positions: [FL, RL, FR, RR] ;;
++  (12,12) 5.0     ; FL_hip_joint
++  (13,13) 5.0     ; FL_thigh_joint
++  (14,14) 2.5     ; FL_calf_joint
++  (15,15) 5.0     ; RL_hip_joint
++  (16,16) 5.0     ; RL_thigh_joint
++  (17,17) 2.5     ; RL_calf_joint
++  (18,18) 5.0     ; FR_hip_joint
++  (19,19) 5.0     ; FR_thigh_joint
++  (20,20) 2.5     ; FR_calf_joint
++  (21,21) 5.0     ; RR_hip_joint
++  (22,22) 5.0     ; RR_thigh_joint
++  (23,23) 2.5     ; RR_calf_joint
++}
++
++; control weight matrix
++R
++{
++  scaling 1e-3
++
++  ;; Feet Contact Forces: [FL, FR, RL, RR] ;;
++  (0,0)   1.0       ; front_left_force
++  (1,1)   1.0       ; front_left_force
++  (2,2)   1.0       ; front_left_force
++  (3,3)   1.0       ; front_right_force
++  (4,4)   1.0       ; front_right_force
++  (5,5)   1.0       ; front_right_force
++  (6,6)   1.0       ; rear_left_force
++  (7,7)   1.0       ; rear_left_force
++  (8,8)   1.0       ; rear_left_force
++  (9,9)   1.0       ; rear_right_force
++  (10,10) 1.0       ; rear_right_force
++  (11,11) 1.0       ; rear_right_force
++
++  ;; foot velocity relative to base: [FL, RL, FR, RR] (uses the Jacobian at nominal configuration) ;;
++  (12,12) 5000.0    ; x
++  (13,13) 5000.0    ; y
++  (14,14) 5000.0    ; z
++  (15,15) 5000.0    ; x
++  (16,16) 5000.0    ; y
++  (17,17) 5000.0    ; z
++  (18,18) 5000.0    ; x
++  (19,19) 5000.0    ; y
++  (20,20) 5000.0    ; z
++  (21,21) 5000.0    ; x
++  (22,22) 5000.0    ; y
++  (23,23) 5000.0    ; z
++}
++
++frictionConeSoftConstraint
++{
++  frictionCoefficient    0.3
++
++  ; relaxed log barrier parameters
++  mu                     0.1
++  delta                  5.0
++}
++
++selfCollision
++{
++  ; Self Collision raw object pairs
++  collisionObjectPairs
++  {
++  }
++
++  ; Self Collision pairs
++  collisionLinkPairs
++  {
++    [0] "FL_calf, FR_calf"
++    [1] "RL_calf, RR_calf"
++    [2] "FL_calf, RL_calf"
++    [3] "FR_calf, RR_calf"
++    [4] "FL_foot, FR_foot"
++    [5] "RL_foot, RR_foot"
++    [6] "FL_foot, RL_foot"
++    [7] "FR_foot, RR_foot"
++  }
++
++  minimumDistance  0.05
++
++  ; relaxed log barrier parameters
++  mu      1e-2
++  delta   1e-3
++}
++
++; Whole body control
++torqueLimitsTask
++{
++   (0,0)  23.7     ; HAA
++   (1,0)  23.7     ; HFE
++   (2,0)  35.5     ; KFE
++}
++
++frictionConeTask
++{
++  frictionCoefficient    0.3
++}
++
++swingLegTask
++{
++    kp                   350
++    kd                   37
++}
++
++weight
++{
++    swingLeg        100
++    baseAccel       1
++    contactForce    0.05
++}
++
++
++; State Estimation
++kalmanFilter
++{
++    footRadius                  0.02
++    imuProcessNoisePosition     0.02
++    imuProcessNoiseVelocity     0.02
++    footProcessNoisePosition    0.002
++    footSensorNoisePosition     0.005
++    footSensorNoiseVelocity     0.1
++    footHeightSensorNoise       0.01
++}
+diff --git a/descriptions/unitree/go2_description/config/ocs2/task.info.bak_stairs b/descriptions/unitree/go2_description/config/ocs2/task.info.bak_stairs
+new file mode 100644
+index 0000000..4745aee
+--- /dev/null
++++ b/descriptions/unitree/go2_description/config/ocs2/task.info.bak_stairs
+@@ -0,0 +1,245 @@
++centroidalModelType             0      // 0: FullCentroidalDynamics, 1: Single Rigid Body Dynamics
++
++legged_robot_interface
++{
++  verbose                               false  // show the loaded parameters
++}
++
++model_settings
++{
++  positionErrorGain             0.0
++  phaseTransitionStanceTime     0.1
++
++  verboseCppAd                  true
++  recompileLibrariesCppAd       false
++  modelFolderCppAd              ocs2_cpp_ad/go2
++}
++
++swing_trajectory_config
++{
++  liftOffVelocity               0.05
++  touchDownVelocity            -0.1
++  swingHeight                   0.15
++  swingTimeScale                0.15
++}
++
++; Multiple_Shooting SQP settings
++sqp
++{
++  nThreads                              3
++  dt                                    0.015
++  sqpIteration                          1
++  deltaTol                              1e-4
++  g_max                                 1e-2
++  g_min                                 1e-6
++  inequalityConstraintMu                0.1
++  inequalityConstraintDelta             5.0
++  projectStateInputEqualityConstraints  true
++  printSolverStatistics                 true
++  printSolverStatus                     false
++  printLinesearch                       false
++  useFeedbackPolicy                     false
++  integratorType                        RK2
++  threadPriority                        60
++}
++
++; Rollout settings
++rollout
++{
++  AbsTolODE                       1e-5
++  RelTolODE                       1e-3
++  timeStep                        0.015
++  integratorType                  ODE45
++  maxNumStepsPerSecond            10000
++  checkNumericalStability         false
++}
++
++mpc
++{
++  timeHorizon                     1.0  ; [s]
++  solutionTimeWindow              -1   ; maximum [s]
++  coldStart                       false
++
++  debugPrint                      false
++
++  mpcDesiredFrequency             100  ; [Hz]
++  mrtDesiredFrequency             1000 ; [Hz] Useless
++}
++
++initialState
++{
++   ;; Normalized Centroidal Momentum: [linear, angular] ;;
++   (0,0)  0.0     ; vcom_x
++   (1,0)  0.0     ; vcom_y
++   (2,0)  0.0     ; vcom_z
++   (3,0)  0.0     ; L_x / robotMass
++   (4,0)  0.0     ; L_y / robotMass
++   (5,0)  0.0     ; L_z / robotMass
++
++   ;; Base Pose: [position, orientation] ;;
++   (6,0)  0.0     ; p_base_x
++   (7,0)  0.0     ; p_base_y
++   (8,0)  0.35     ; p_base_z
++   (9,0)  0.0     ; theta_base_z
++   (10,0) 0.0     ; theta_base_y
++   (11,0) 0.0     ; theta_base_x
++
++   ;; Leg Joint Positions: [FL, RL, FR, RR] ;;
++   (12,0) -0.0   ; FL_hip_joint
++   (13,0)  0.72   ; FL_thigh_joint
++   (14,0) -1.44   ; FL_calf_joint
++   (15,0) -0.0   ; RL_hip_joint
++   (16,0)  0.72   ; RL_thigh_joint
++   (17,0) -1.44   ; RL_calf_joint
++   (18,0)  0.0   ; FR_hip_joint
++   (19,0)  0.72   ; FR_thigh_joint
++   (20,0) -1.44   ; FR_calf_joint
++   (21,0)  0.0   ; RR_hip_joint
++   (22,0)  0.72   ; RR_thigh_joint
++   (23,0) -1.44   ; RR_calf_joint
++}
++
++; standard state weight matrix
++Q
++{
++  scaling 1e+0
++
++  ;; Normalized Centroidal Momentum: [linear, angular] ;;
++  (0,0)   15.0     ; vcom_x
++  (1,1)   15.0     ; vcom_y
++  (2,2)   100.0    ; vcom_z
++  (3,3)   10.0     ; L_x / robotMass
++  (4,4)   30.0     ; L_y / robotMass
++  (5,5)   30.0     ; L_z / robotMass
++
++  ;; Base Pose: [position, orientation] ;;
++  (6,6)   1000.0   ; p_base_x
++  (7,7)   1000.0   ; p_base_y
++  (8,8)   1500.0   ; p_base_z
++  (9,9)   100.0    ; theta_base_z
++  (10,10) 300.0    ; theta_base_y
++  (11,11) 300.0    ; theta_base_x
++
++  ;; Leg Joint Positions: [FL, RL, FR, RR] ;;
++  (12,12) 5.0     ; FL_hip_joint
++  (13,13) 5.0     ; FL_thigh_joint
++  (14,14) 2.5     ; FL_calf_joint
++  (15,15) 5.0     ; RL_hip_joint
++  (16,16) 5.0     ; RL_thigh_joint
++  (17,17) 2.5     ; RL_calf_joint
++  (18,18) 5.0     ; FR_hip_joint
++  (19,19) 5.0     ; FR_thigh_joint
++  (20,20) 2.5     ; FR_calf_joint
++  (21,21) 5.0     ; RR_hip_joint
++  (22,22) 5.0     ; RR_thigh_joint
++  (23,23) 2.5     ; RR_calf_joint
++}
++
++; control weight matrix
++R
++{
++  scaling 1e-3
++
++  ;; Feet Contact Forces: [FL, FR, RL, RR] ;;
++  (0,0)   1.0       ; front_left_force
++  (1,1)   1.0       ; front_left_force
++  (2,2)   1.0       ; front_left_force
++  (3,3)   1.0       ; front_right_force
++  (4,4)   1.0       ; front_right_force
++  (5,5)   1.0       ; front_right_force
++  (6,6)   1.0       ; rear_left_force
++  (7,7)   1.0       ; rear_left_force
++  (8,8)   1.0       ; rear_left_force
++  (9,9)   1.0       ; rear_right_force
++  (10,10) 1.0       ; rear_right_force
++  (11,11) 1.0       ; rear_right_force
++
++  ;; foot velocity relative to base: [FL, RL, FR, RR] (uses the Jacobian at nominal configuration) ;;
++  (12,12) 5000.0    ; x
++  (13,13) 5000.0    ; y
++  (14,14) 5000.0    ; z
++  (15,15) 5000.0    ; x
++  (16,16) 5000.0    ; y
++  (17,17) 5000.0    ; z
++  (18,18) 5000.0    ; x
++  (19,19) 5000.0    ; y
++  (20,20) 5000.0    ; z
++  (21,21) 5000.0    ; x
++  (22,22) 5000.0    ; y
++  (23,23) 5000.0    ; z
++}
++
++frictionConeSoftConstraint
++{
++  frictionCoefficient    0.3
++
++  ; relaxed log barrier parameters
++  mu                     0.1
++  delta                  5.0
++}
++
++selfCollision
++{
++  ; Self Collision raw object pairs
++  collisionObjectPairs
++  {
++  }
++
++  ; Self Collision pairs
++  collisionLinkPairs
++  {
++    [0] "FL_calf, FR_calf"
++    [1] "RL_calf, RR_calf"
++    [2] "FL_calf, RL_calf"
++    [3] "FR_calf, RR_calf"
++    [4] "FL_foot, FR_foot"
++    [5] "RL_foot, RR_foot"
++    [6] "FL_foot, RL_foot"
++    [7] "FR_foot, RR_foot"
++  }
++
++  minimumDistance  0.05
++
++  ; relaxed log barrier parameters
++  mu      1e-2
++  delta   1e-3
++}
++
++; Whole body control
++torqueLimitsTask
++{
++   (0,0)  23.7     ; HAA
++   (1,0)  23.7     ; HFE
++   (2,0)  35.5     ; KFE
++}
++
++frictionConeTask
++{
++  frictionCoefficient    0.3
++}
++
++swingLegTask
++{
++    kp                   350
++    kd                   37
++}
++
++weight
++{
++    swingLeg        100
++    baseAccel       1
++    contactForce    0.05
++}
++
++
++; State Estimation
++kalmanFilter
++{
++    footRadius                  0.02
++    imuProcessNoisePosition     0.02
++    imuProcessNoiseVelocity     0.02
++    footProcessNoisePosition    0.002
++    footSensorNoisePosition     0.005
++    footSensorNoiseVelocity     0.1
++    footHeightSensorNoise       0.01
++}
 diff --git a/descriptions/unitree/go2_description/config/robot_control.yaml b/descriptions/unitree/go2_description/config/robot_control.yaml
 index d94b404..84a4026 100644
 --- a/descriptions/unitree/go2_description/config/robot_control.yaml
@@ -717,3 +3350,472 @@ index d203164..66ebd0d 100644
  ament_target_dependencies(
          ${PROJECT_NAME}
          ${THIS_PACKAGE_INCLUDE_DEPENDS}
+diff --git a/hardwares/hardware_unitree_sdk2/include/hardware_unitree_sdk2/HardwareUnitree.h b/hardwares/hardware_unitree_sdk2/include/hardware_unitree_sdk2/HardwareUnitree.h
+index 0db2de3..3235763 100644
+--- a/hardwares/hardware_unitree_sdk2/include/hardware_unitree_sdk2/HardwareUnitree.h
++++ b/hardwares/hardware_unitree_sdk2/include/hardware_unitree_sdk2/HardwareUnitree.h
+@@ -63,6 +63,8 @@ protected:
+     std::string network_interface_ = "lo";
+     int domain_ = 1;
+     bool show_foot_force_ = false;
++    // warn-once latch for the non-finite command guard in write()
++    bool cmd_bad_warned_ = false;
+ 
+     /*publisher*/
+     unitree::robot::ChannelPublisherPtr<unitree_go::msg::dds_::LowCmd_> low_cmd_publisher_;
+diff --git a/hardwares/hardware_unitree_sdk2/include/hardware_unitree_sdk2/HardwareUnitree.h.bak_nanguard b/hardwares/hardware_unitree_sdk2/include/hardware_unitree_sdk2/HardwareUnitree.h.bak_nanguard
+new file mode 100644
+index 0000000..0db2de3
+--- /dev/null
++++ b/hardwares/hardware_unitree_sdk2/include/hardware_unitree_sdk2/HardwareUnitree.h.bak_nanguard
+@@ -0,0 +1,74 @@
++//
++// Created by biao on 24-9-9.
++//
++
++
++#ifndef HARDWAREUNITREE_H
++#define HARDWAREUNITREE_H
++
++#include "hardware_interface/system_interface.hpp"
++#include <unitree/idl/go2/WirelessController_.hpp>
++#include <unitree/idl/go2/LowState_.hpp>
++#include <unitree/idl/go2/LowCmd_.hpp>
++#include <unitree/idl/go2/SportModeState_.hpp>
++#include <unitree/robot/channel/channel_publisher.hpp>
++#include <unitree/robot/channel/channel_subscriber.hpp>
++
++class HardwareUnitree final : public hardware_interface::SystemInterface {
++public:
++    CallbackReturn on_init(const hardware_interface::HardwareInfo &info) override;
++
++    std::vector<hardware_interface::StateInterface> export_state_interfaces() override;
++
++    std::vector<hardware_interface::CommandInterface> export_command_interfaces() override;
++
++    hardware_interface::return_type read(const rclcpp::Time &time, const rclcpp::Duration &period) override;
++
++    hardware_interface::return_type write(const rclcpp::Time & /*time*/, const rclcpp::Duration & /*period*/) override;
++
++protected:
++    std::vector<double> joint_torque_command_;
++    std::vector<double> joint_position_command_;
++    std::vector<double> joint_velocities_command_;
++    std::vector<double> joint_kp_command_;
++    std::vector<double> joint_kd_command_;
++
++    std::vector<double> joint_position_;
++    std::vector<double> joint_velocities_;
++    std::vector<double> joint_effort_;
++
++    std::vector<double> imu_states_;
++    std::vector<double> foot_force_;
++    std::vector<double> high_states_;
++
++    std::unordered_map<std::string, std::vector<std::string> > joint_interfaces = {
++        {"position", {}},
++        {"velocity", {}},
++        {"effort", {}}
++    };
++
++
++    void initLowCmd();
++
++    void lowStateMessageHandle(const void *messages);
++
++    void highStateMessageHandle(const void *messages);
++
++    void remoteWirelessHandle(const void *messages);
++
++    unitree_go::msg::dds_::LowCmd_ low_cmd_{}; // default init
++    unitree_go::msg::dds_::LowState_ low_state_{}; // default init
++    unitree_go::msg::dds_::SportModeState_ high_state_{}; // default init
++
++    std::string network_interface_ = "lo";
++    int domain_ = 1;
++    bool show_foot_force_ = false;
++
++    /*publisher*/
++    unitree::robot::ChannelPublisherPtr<unitree_go::msg::dds_::LowCmd_> low_cmd_publisher_;
++    /*subscriber*/
++    unitree::robot::ChannelSubscriberPtr<unitree_go::msg::dds_::LowState_> lows_tate_subscriber_;
++    unitree::robot::ChannelSubscriberPtr<unitree_go::msg::dds_::SportModeState_> high_state_subscriber_;
++};
++
++#endif //HARDWAREUNITREE_H
+diff --git a/hardwares/hardware_unitree_sdk2/src/HardwareUnitree.cpp b/hardwares/hardware_unitree_sdk2/src/HardwareUnitree.cpp
+index 2dfb09c..603bb53 100644
+--- a/hardwares/hardware_unitree_sdk2/src/HardwareUnitree.cpp
++++ b/hardwares/hardware_unitree_sdk2/src/HardwareUnitree.cpp
+@@ -4,6 +4,7 @@
+ 
+ #include "hardware_unitree_sdk2/HardwareUnitree.h"
+ #include "crc32.h"
++#include <cmath>
+ 
+ #define TOPIC_LOWCMD "rt/lowcmd"
+ #define TOPIC_LOWSTATE "rt/lowstate"
+@@ -224,15 +225,74 @@ return_type HardwareUnitree::read(const rclcpp::Time& /*time*/, const rclcpp::Du
+ 
+ return_type HardwareUnitree::write(const rclcpp::Time& /*time*/, const rclcpp::Duration& /*period*/)
+ {
+-    // send command
++    // SAFETY GUARD (added 2026-11-23, before the first torque-enabled cage run).
++    //
++    // This function publishes a LowCmd to the real motors on EVERY control cycle, and
++    // ros2_control initialises command interfaces to NaN. Before the guard, the window
++    // between hardware activation and the first controller update streamed NaN q/kp/kd/
++    // tau straight to the actuators, and a mid-run controller fault (or a deactivated
++    // controller) did the same. Motor behaviour on NaN is undefined.
++    //
++    // On any non-finite or out-of-range command we substitute a soft damper
++    // (kp=0, kd=2, tau=0) -- the same state the OCS2 PASSIVE mode and the deploy
++    // scripts use -- rather than publishing garbage or nothing. Publishing nothing is
++    // NOT a safe alternative: the motors would hold their last command.
++    bool cmd_bad = false;
+     for (int i(0); i < 12; ++i)
+     {
+-        low_cmd_.motor_cmd()[i].mode() = 0x01;
+-        low_cmd_.motor_cmd()[i].q() = static_cast<float>(joint_position_command_[i]);
+-        low_cmd_.motor_cmd()[i].dq() = static_cast<float>(joint_velocities_command_[i]);
+-        low_cmd_.motor_cmd()[i].kp() = static_cast<float>(joint_kp_command_[i]);
+-        low_cmd_.motor_cmd()[i].kd() = static_cast<float>(joint_kd_command_[i]);
+-        low_cmd_.motor_cmd()[i].tau() = static_cast<float>(joint_torque_command_[i]);
++        if (!std::isfinite(joint_position_command_[i]) ||
++            !std::isfinite(joint_velocities_command_[i]) ||
++            !std::isfinite(joint_kp_command_[i]) ||
++            !std::isfinite(joint_kd_command_[i]) ||
++            !std::isfinite(joint_torque_command_[i]) ||
++            std::abs(joint_torque_command_[i]) > 60.0 ||
++            joint_kp_command_[i] < 0.0 || joint_kp_command_[i] > 200.0 ||
++            joint_kd_command_[i] < 0.0 || joint_kd_command_[i] > 20.0)
++        {
++            cmd_bad = true;
++            break;
++        }
++    }
++
++    if (cmd_bad)
++    {
++        if (!cmd_bad_warned_)
++        {
++            cmd_bad_warned_ = true;
++            RCLCPP_ERROR(rclcpp::get_logger("HardwareUnitree"),
++                         "non-finite or out-of-range joint command -- sending DAMPING "
++                         "(kp=0 kd=2 tau=0) instead. This is expected for the first few "
++                         "cycles before a controller is active; if it persists, the "
++                         "controller is faulted.");
++        }
++        for (int i(0); i < 12; ++i)
++        {
++            low_cmd_.motor_cmd()[i].mode() = 0x01;
++            low_cmd_.motor_cmd()[i].q() = 0.0f;
++            low_cmd_.motor_cmd()[i].dq() = 0.0f;
++            low_cmd_.motor_cmd()[i].kp() = 0.0f;
++            low_cmd_.motor_cmd()[i].kd() = 2.0f;
++            low_cmd_.motor_cmd()[i].tau() = 0.0f;
++        }
++    }
++    else
++    {
++        if (cmd_bad_warned_)
++        {
++            cmd_bad_warned_ = false;
++            RCLCPP_INFO(rclcpp::get_logger("HardwareUnitree"),
++                        "joint commands valid again -- resuming normal control");
++        }
++        // send command
++        for (int i(0); i < 12; ++i)
++        {
++            low_cmd_.motor_cmd()[i].mode() = 0x01;
++            low_cmd_.motor_cmd()[i].q() = static_cast<float>(joint_position_command_[i]);
++            low_cmd_.motor_cmd()[i].dq() = static_cast<float>(joint_velocities_command_[i]);
++            low_cmd_.motor_cmd()[i].kp() = static_cast<float>(joint_kp_command_[i]);
++            low_cmd_.motor_cmd()[i].kd() = static_cast<float>(joint_kd_command_[i]);
++            low_cmd_.motor_cmd()[i].tau() = static_cast<float>(joint_torque_command_[i]);
++        }
+     }
+ 
+     low_cmd_.crc() = crc32_core(reinterpret_cast<uint32_t*>(&low_cmd_),
+diff --git a/hardwares/hardware_unitree_sdk2/src/HardwareUnitree.cpp.bak_nanguard b/hardwares/hardware_unitree_sdk2/src/HardwareUnitree.cpp.bak_nanguard
+new file mode 100644
+index 0000000..2dfb09c
+--- /dev/null
++++ b/hardwares/hardware_unitree_sdk2/src/HardwareUnitree.cpp.bak_nanguard
+@@ -0,0 +1,276 @@
++//
++// Created by biao on 24-9-9.
++//
++
++#include "hardware_unitree_sdk2/HardwareUnitree.h"
++#include "crc32.h"
++
++#define TOPIC_LOWCMD "rt/lowcmd"
++#define TOPIC_LOWSTATE "rt/lowstate"
++#define TOPIC_HIGHSTATE "rt/sportmodestate"
++
++using namespace unitree::robot;
++using hardware_interface::return_type;
++
++rclcpp_lifecycle::node_interfaces::LifecycleNodeInterface::CallbackReturn HardwareUnitree::on_init(
++    const hardware_interface::HardwareInfo& info)
++{
++    if (SystemInterface::on_init(info) != CallbackReturn::SUCCESS)
++    {
++        return CallbackReturn::ERROR;
++    }
++
++    joint_torque_command_.assign(12, 0);
++    joint_position_command_.assign(12, 0);
++    joint_velocities_command_.assign(12, 0);
++    joint_kp_command_.assign(12, 0);
++    joint_kd_command_.assign(12, 0);
++
++    joint_position_.assign(12, 0);
++    joint_velocities_.assign(12, 0);
++    joint_effort_.assign(12, 0);
++
++    imu_states_.assign(10, 0);
++    foot_force_.assign(4, 0);
++    high_states_.assign(6, 0);
++
++    for (const auto& joint : info_.joints)
++    {
++        for (const auto& interface : joint.state_interfaces)
++        {
++            joint_interfaces[interface.name].push_back(joint.name);
++        }
++    }
++
++
++    if (const auto network_interface_param = info.hardware_parameters.find("network_interface"); network_interface_param
++        != info.hardware_parameters.end())
++    {
++        network_interface_ = network_interface_param->second;
++    }
++    if (const auto domain_param = info.hardware_parameters.find("domain"); domain_param != info.hardware_parameters.
++        end())
++    {
++        domain_ = std::stoi(domain_param->second);
++    }
++    if (const auto show_foot_force_param = info.hardware_parameters.find("show_foot_force"); show_foot_force_param !=
++        info.hardware_parameters.end())
++    {
++        show_foot_force_ = show_foot_force_param->second == "true";
++    }
++
++    RCLCPP_INFO(get_logger(), " network_interface: %s, domain: %d", network_interface_.c_str(), domain_);
++    ChannelFactory::Instance()->Init(domain_, network_interface_);
++
++    low_cmd_publisher_ =
++        std::make_shared<ChannelPublisher<unitree_go::msg::dds_::LowCmd_>>(
++            TOPIC_LOWCMD);
++    low_cmd_publisher_->InitChannel();
++
++    lows_tate_subscriber_ =
++        std::make_shared<ChannelSubscriber<unitree_go::msg::dds_::LowState_>>(
++            TOPIC_LOWSTATE);
++    lows_tate_subscriber_->InitChannel(
++        [this](auto&& PH1)
++        {
++            lowStateMessageHandle(std::forward<decltype(PH1)>(PH1));
++        },
++        1);
++    initLowCmd();
++
++    high_state_subscriber_ =
++        std::make_shared<ChannelSubscriber<unitree_go::msg::dds_::SportModeState_>>(
++            TOPIC_HIGHSTATE);
++    high_state_subscriber_->InitChannel(
++        [this](auto&& PH1)
++        {
++            highStateMessageHandle(std::forward<decltype(PH1)>(PH1));
++        },
++        1);
++
++
++    return SystemInterface::on_init(info);
++}
++
++std::vector<hardware_interface::StateInterface> HardwareUnitree::export_state_interfaces()
++{
++    std::vector<hardware_interface::StateInterface> state_interfaces;
++
++    int ind = 0;
++    for (const auto& joint_name : joint_interfaces["position"])
++    {
++        state_interfaces.emplace_back(joint_name, "position", &joint_position_[ind++]);
++    }
++
++    ind = 0;
++    for (const auto& joint_name : joint_interfaces["velocity"])
++    {
++        state_interfaces.emplace_back(joint_name, "velocity", &joint_velocities_[ind++]);
++    }
++
++    ind = 0;
++    for (const auto& joint_name : joint_interfaces["effort"])
++    {
++        state_interfaces.emplace_back(joint_name, "effort", &joint_effort_[ind++]);
++    }
++
++    // export imu sensor state interface
++    for (uint i = 0; i < info_.sensors[0].state_interfaces.size(); i++)
++    {
++        state_interfaces.emplace_back(
++            info_.sensors[0].name, info_.sensors[0].state_interfaces[i].name, &imu_states_[i]);
++    }
++
++    // export foot force sensor state interface
++    if (info_.sensors.size() > 1)
++    {
++        for (uint i = 0; i < info_.sensors[1].state_interfaces.size(); i++)
++        {
++            state_interfaces.emplace_back(
++                info_.sensors[1].name, info_.sensors[1].state_interfaces[i].name, &foot_force_[i]);
++        }
++    }
++
++    // export odometer state interface
++    if (info_.sensors.size() > 2)
++    {
++        // export high state interface
++        for (uint i = 0; i < info_.sensors[2].state_interfaces.size(); i++)
++        {
++            state_interfaces.emplace_back(
++                info_.sensors[2].name, info_.sensors[2].state_interfaces[i].name, &high_states_[i]);
++        }
++    }
++
++
++    return
++        state_interfaces;
++}
++
++std::vector<hardware_interface::CommandInterface> HardwareUnitree::export_command_interfaces()
++{
++    std::vector<hardware_interface::CommandInterface> command_interfaces;
++
++    int ind = 0;
++    for (const auto& joint_name : joint_interfaces["position"])
++    {
++        command_interfaces.emplace_back(joint_name, "position", &joint_position_command_[ind++]);
++    }
++
++    ind = 0;
++    for (const auto& joint_name : joint_interfaces["velocity"])
++    {
++        command_interfaces.emplace_back(joint_name, "velocity", &joint_velocities_command_[ind++]);
++    }
++
++    ind = 0;
++    for (const auto& joint_name : joint_interfaces["effort"])
++    {
++        command_interfaces.emplace_back(joint_name, "effort", &joint_torque_command_[ind]);
++        command_interfaces.emplace_back(joint_name, "kp", &joint_kp_command_[ind]);
++        command_interfaces.emplace_back(joint_name, "kd", &joint_kd_command_[ind]);
++        ind++;
++    }
++    return command_interfaces;
++}
++
++return_type HardwareUnitree::read(const rclcpp::Time& /*time*/, const rclcpp::Duration& /*period*/)
++{
++    // joint states
++    for (int i(0); i < 12; ++i)
++    {
++        joint_position_[i] = low_state_.motor_state()[i].q();
++        joint_velocities_[i] = low_state_.motor_state()[i].dq();
++        joint_effort_[i] = low_state_.motor_state()[i].tau_est();
++    }
++
++    // imu states
++    imu_states_[0] = low_state_.imu_state().quaternion()[0]; // w
++    imu_states_[1] = low_state_.imu_state().quaternion()[1]; // x
++    imu_states_[2] = low_state_.imu_state().quaternion()[2]; // y
++    imu_states_[3] = low_state_.imu_state().quaternion()[3]; // z
++    imu_states_[4] = low_state_.imu_state().gyroscope()[0];
++    imu_states_[5] = low_state_.imu_state().gyroscope()[1];
++    imu_states_[6] = low_state_.imu_state().gyroscope()[2];
++    imu_states_[7] = low_state_.imu_state().accelerometer()[0];
++    imu_states_[8] = low_state_.imu_state().accelerometer()[1];
++    imu_states_[9] = low_state_.imu_state().accelerometer()[2];
++
++    // contact states
++    foot_force_[0] = low_state_.foot_force()[0];
++    foot_force_[1] = low_state_.foot_force()[1];
++    foot_force_[2] = low_state_.foot_force()[2];
++    foot_force_[3] = low_state_.foot_force()[3];
++
++    if (show_foot_force_)
++    {
++        RCLCPP_INFO(get_logger(), "foot_force(): %f, %f, %f, %f", foot_force_[0], foot_force_[1], foot_force_[2],
++                    foot_force_[3]);
++    }
++
++    // high states
++    high_states_[0] = high_state_.position()[0];
++    high_states_[1] = high_state_.position()[1];
++    high_states_[2] = high_state_.position()[2];
++    high_states_[3] = high_state_.velocity()[0];
++    high_states_[4] = high_state_.velocity()[1];
++    high_states_[5] = high_state_.velocity()[2];
++
++    // RCLCPP_INFO(get_logger(), "high state: %f %f %f %f %f %f", high_states_[0], high_states_[1], high_states_[2],
++    //             high_states_[3], high_states_[4], high_states_[5]);
++
++    return return_type::OK;
++}
++
++return_type HardwareUnitree::write(const rclcpp::Time& /*time*/, const rclcpp::Duration& /*period*/)
++{
++    // send command
++    for (int i(0); i < 12; ++i)
++    {
++        low_cmd_.motor_cmd()[i].mode() = 0x01;
++        low_cmd_.motor_cmd()[i].q() = static_cast<float>(joint_position_command_[i]);
++        low_cmd_.motor_cmd()[i].dq() = static_cast<float>(joint_velocities_command_[i]);
++        low_cmd_.motor_cmd()[i].kp() = static_cast<float>(joint_kp_command_[i]);
++        low_cmd_.motor_cmd()[i].kd() = static_cast<float>(joint_kd_command_[i]);
++        low_cmd_.motor_cmd()[i].tau() = static_cast<float>(joint_torque_command_[i]);
++    }
++
++    low_cmd_.crc() = crc32_core(reinterpret_cast<uint32_t*>(&low_cmd_),
++                                (sizeof(unitree_go::msg::dds_::LowCmd_) >> 2) - 1);
++    low_cmd_publisher_->Write(low_cmd_);
++    return return_type::OK;
++}
++
++void HardwareUnitree::initLowCmd()
++{
++    low_cmd_.head()[0] = 0xFE;
++    low_cmd_.head()[1] = 0xEF;
++    low_cmd_.level_flag() = 0xFF;
++    low_cmd_.gpio() = 0;
++
++    for (int i = 0; i < 20; i++)
++    {
++        low_cmd_.motor_cmd()[i].mode() =
++            0x01; // motor switch to servo (PMSM) mode
++        low_cmd_.motor_cmd()[i].q() = 0;
++        low_cmd_.motor_cmd()[i].kp() = 0;
++        low_cmd_.motor_cmd()[i].dq() = 0;
++        low_cmd_.motor_cmd()[i].kd() = 0;
++        low_cmd_.motor_cmd()[i].tau() = 0;
++    }
++}
++
++void HardwareUnitree::lowStateMessageHandle(const void* messages)
++{
++    low_state_ = *static_cast<const unitree_go::msg::dds_::LowState_*>(messages);
++}
++
++void HardwareUnitree::highStateMessageHandle(const void* messages)
++{
++    high_state_ = *static_cast<const unitree_go::msg::dds_::SportModeState_*>(messages);
++}
++
++#include "pluginlib/class_list_macros.hpp"
++
++PLUGINLIB_EXPORT_CLASS(
++    HardwareUnitree, hardware_interface::SystemInterface)

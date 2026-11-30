@@ -8,6 +8,12 @@
     height_layer: 'elevation'
     target_frame_id: 'odom'
     submap:
+      # 3.5 m = LOCAL view (repo value). At spawn this yields only 3 planar
+      # regions (0.00/0.08/0.16) because the submap ends at x=1.67, clipping the
+      # 0.24 tread and excluding the 0.32 platform -- that is EXPECTED, the upper
+      # treads come into view as the robot approaches. Widening to 6.0 reveals all
+      # 6 regions from spawn but is not the documented config; use it only to
+      # confirm the decomposition can resolve every level.
       width: 3.5
       length: 3.5
     publish_to_controller: true

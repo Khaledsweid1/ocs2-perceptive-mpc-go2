@@ -4,3 +4,10 @@
 quadruped_ros2_control  5434c5810d1a7fe223bcfd04550e9d3bfdd4b458  https://github.com/legubiao/quadruped_ros2_control
 ocs2_ros2               b6a7314a58b108628c3c8e3d18c65307a4cddae6  https://github.com/legubiao/ocs2_ros2
 grid_map                d9614992e36c66d3fe67d9125ca105a0a47676fe  https://github.com/ANYbotics/grid_map.git
+
+# 2026-11-30: quadruped_ros2_control.patch REGENERATED from the live working tree
+# (40947 -> 169431 bytes, 38 files, +3145 lines). The July patch predated four months of
+# work that existed only on one laptop: the pinocchio 4.1 ABI rebuild, the
+# setupPreComputation() fix that made foot placement live, ETH's barrier weights, the
+# FootTrackingConstraint foot-position cost, the HardwareUnitree NaN guard, the cage
+# preflight, and the lateral-hold work. Base commit is unchanged.
