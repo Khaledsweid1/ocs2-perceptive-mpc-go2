@@ -1,0 +1,272 @@
+model_settings
+{
+  algorithm                     SQP
+  recompileLibraries            false   ; GO2 libs generated in /tmp/ocs2 on 2026-12-01
+  robotName                     go2
+
+  analyticalInverseKinematics   false   ; GO2: ANYmal's analytic IK does not apply
+
+  frictionCoefficient           0.5
+  gripperForce                  0.0   ; [N] negative gripper force -> minimum force in normal direction
+  muFrictionCone                0.1
+  deltaFrictionCone             5.0
+
+  muFootPlacement               0.1   ; magnitude scaling
+  deltaFootPlacement            0.01  ; [m] distance from constraint boundary where the barrier becomes quadratic.
+
+  muSdf                         2.5
+  deltaSdf                      0.005
+
+  muJointsPosition              0.1
+  deltaJointsPosition           0.01
+  muJointsVelocity              0.1
+  deltaJointsVelocity           0.1
+  muJointsTorque                1.0
+  deltaJointsTorque             1.0
+
+  joint_lower_limits
+  {
+     (0,0)    -1.0472       ; FL_hip
+     (1,0)    -1.5708       ; FL_thigh
+     (2,0)    -2.7227       ; FL_calf
+     (3,0)    -1.0472       ; FR_hip
+     (4,0)    -1.5708       ; FR_thigh
+     (5,0)    -2.7227       ; FR_calf
+     (6,0)    -1.0472       ; RL_hip
+     (7,0)    -1.5708       ; RL_thigh
+     (8,0)    -2.7227       ; RL_calf
+     (9,0)    -1.0472       ; RR_hip
+     (10,0)    -1.5708       ; RR_thigh
+     (11,0)    -2.7227       ; RR_calf
+  }
+
+  joint_upper_limits
+  {
+     (0,0)     1.0472       ; FL_hip
+     (1,0)     3.4907       ; FL_thigh
+     (2,0)   -0.83776       ; FL_calf
+     (3,0)     1.0472       ; FR_hip
+     (4,0)     3.4907       ; FR_thigh
+     (5,0)   -0.83776       ; FR_calf
+     (6,0)     1.0472       ; RL_hip
+     (7,0)     3.4907       ; RL_thigh
+     (8,0)   -0.83776       ; RL_calf
+     (9,0)     1.0472       ; RR_hip
+     (10,0)     3.4907       ; RR_thigh
+     (11,0)   -0.83776       ; RR_calf
+  }
+
+  joint_velocity_limits
+  {
+     (0,0)       30.1       ; FL_hip
+     (1,0)       30.1       ; FL_thigh
+     (2,0)      20.06       ; FL_calf
+     (3,0)       30.1       ; FR_hip
+     (4,0)       30.1       ; FR_thigh
+     (5,0)      20.06       ; FR_calf
+     (6,0)       30.1       ; RL_hip
+     (7,0)       30.1       ; RL_thigh
+     (8,0)      20.06       ; RL_calf
+     (9,0)       30.1       ; RR_hip
+     (10,0)       30.1       ; RR_thigh
+     (11,0)      20.06       ; RR_calf
+  }
+
+  joint_torque_limits
+  {
+     (0,0)      23.70       ; FL_hip
+     (1,0)      23.70       ; FL_thigh
+     (2,0)      35.55       ; FL_calf
+     (3,0)      23.70       ; FR_hip
+     (4,0)      23.70       ; FR_thigh
+     (5,0)      35.55       ; FR_calf
+     (6,0)      23.70       ; RL_hip
+     (7,0)      23.70       ; RL_thigh
+     (8,0)      35.55       ; RL_calf
+     (9,0)      23.70       ; RR_hip
+     (10,0)      23.70       ; RR_thigh
+     (11,0)      35.55       ; RR_calf
+  }
+
+  swing_trajectory_settings
+  {
+    liftOffVelocity               0.2
+    touchDownVelocity            -0.4
+    swingHeight                   0.08
+    touchdownAfterHorizon         0.2
+    errorGain                     20.0
+    swingTimeScale                0.15
+    sdfMidswingMargin             0.04
+    terrainMargin                 0.0
+    previousFootholdFactor        0.333
+    previousFootholdDeadzone      0.05
+    previousFootholdTimeDeadzone  0.25
+  }
+}
+
+terrainPlane
+{
+  position
+  {
+    x       0.0;
+    y       0.0;
+    z       0.0;
+  }
+  orientation
+  {
+    roll    0.0;
+    pitch   0.0;
+    yaw     0.0;
+  }
+}
+
+defaultModeSequenceTemplate
+{
+  modeSequence
+  {
+    [0]  STANCE
+  }
+  switchingTimes
+  {
+    [0]  0.0
+    [1]  1.0
+  }
+}
+
+; DDP settings
+ddp
+{
+  algorithm                       SLQ
+
+  nThreads                        4
+  threadPriority                  50
+
+  maxNumIterations                1
+  minRelCost                      1e-1
+  constraintTolerance             5e-3
+
+  displayInfo                     false
+  displayShortSummary             false
+  checkNumericalStability         false
+  debugPrintRollout               false
+  debugCaching                    false
+
+  AbsTolODE                       1e-5
+  RelTolODE                       1e-3
+  maxNumStepsPerSecond            10000
+  timeStep                        0.015
+  backwardPassIntegratorType      ODE45
+
+  constraintPenaltyInitialValue   20.0
+  constraintPenaltyIncreaseRate   2.0
+
+  preComputeRiccatiTerms          true
+
+  useFeedbackPolicy               true
+
+  strategy                        LINE_SEARCH
+  lineSearch
+  {
+      minStepLength                 1e-4
+      maxStepLength                 1.0
+      hessianCorrectionStrategy     DIAGONAL_SHIFT
+      hessianCorrectionMultiple     1e-5
+  }
+}
+
+; Rollout settings
+rollout
+{
+  AbsTolODE                       1e-5
+  RelTolODE                       1e-3
+  timeStep                        0.015
+  integratorType                  ODE45
+  maxNumStepsPerSecond            10000
+  checkNumericalStability         false
+}
+
+mpc
+{
+  timeHorizon                     1.0
+  solutionTimeWindow              -1  ; [s]
+  coldStart                       false
+
+  debugPrint                      false
+
+  mpcDesiredFrequency             20  ; [Hz]
+  mrtDesiredFrequency             400 ; [Hz]
+}
+
+; initial state
+initialRobotState
+{
+   ; orientation
+   (0,0) 0.0     ; x
+   (1,0) 0.0     ; y
+   (2,0) 0.0     ; z
+
+   ; position
+   (3,0) 0.0     ; x
+   (4,0) 0.0     ; y
+   (5,0) 0.32    ; z   GO2 stance height
+
+   ; angular velocity
+   (6,0) 0.0    ; x
+   (7,0) 0.0    ; y
+   (8,0) 0.0    ; z
+
+   ; translational velocity
+   (9,0)  0.0    ; x
+   (10,0) 0.0    ; y
+   (11,0) 0.0    ; z
+
+   ; joint state
+   (12,0)    0.1  ; FL_hip
+   (13,0)    0.8  ; FL_thigh
+   (14,0)   -1.5  ; FL_calf
+   (15,0)   -0.1  ; FR_hip
+   (16,0)    0.8  ; FR_thigh
+   (17,0)   -1.5  ; FR_calf
+   (18,0)    0.1  ; RL_hip
+   (19,0)    1.0  ; RL_thigh
+   (20,0)   -1.5  ; RL_calf
+   (21,0)   -0.1  ; RR_hip
+   (22,0)    1.0  ; RR_thigh
+   (23,0)   -1.5  ; RR_calf
+}
+
+tracking_cost_weights
+{
+    ; Base
+    roll                   100.0;
+    pitch                  300.0;
+    yaw                    300.0;
+    base_position_x       1000.0;
+    base_position_y       1000.0;
+    base_position_z       1500.0;
+    base_angular_vel_x      10.0;
+    base_angular_vel_y      30.0;
+    base_angular_vel_z      30.0;
+    base_linear_vel_x       15.0;
+    base_linear_vel_y       15.0;
+    base_linear_vel_z       30.0;
+
+    ; Per leg
+    joint_position_HAA       2.0;
+    joint_position_HFE       2.0;
+    joint_position_KFE       1.0;
+    foot_position_x         60.0;
+    foot_position_y         60.0;
+    foot_position_z         60.0;
+    joint_velocity_HAA      0.02;
+    joint_velocity_HFE      0.02;
+    joint_velocity_KFE      0.01;
+    foot_velocity_x         10.0;
+    foot_velocity_y         10.0;
+    foot_velocity_z         10.0;
+    contact_force_x        0.001;
+    contact_force_y        0.001;
+    contact_force_z        0.001;
+}
+
+

@@ -1,0 +1,76 @@
+; Go2 frame declaration for ETH's switched-model perceptive MPC.
+;
+; Limb order is ETH's LF, RF, LH, RH, which maps exactly onto the Go2's
+; FL, FR, RL, RR -- the same PIN/MuJoCo qpos order used everywhere else in this
+; project, so no reordering is needed anywhere.
+;
+; `root` per limb is the HAA-equivalent (the hip abduction joint); `tip` is the foot
+; frame. Go2 foot frames come from the *_foot_fixed joints, so the frame name is
+; <leg>_foot. Collision spheres sit on the calf links (ANYmal puts them on the KFE
+; knee frame); 0.022 m is the Go2's actual foot-sphere radius, and the calf link is
+; 0.213 m long, hence the -0.10 m mid-shank offset.
+
+root    base
+
+left_front {
+    root    FL_hip_joint
+    tip     FL_foot
+    joints {
+        [0] FL_hip_joint
+        [1] FL_thigh_joint
+        [2] FL_calf_joint
+    }
+}
+
+right_front {
+    root    FR_hip_joint
+    tip     FR_foot
+    joints {
+        [0] FR_hip_joint
+        [1] FR_thigh_joint
+        [2] FR_calf_joint
+    }
+}
+
+left_hind {
+    root    RL_hip_joint
+    tip     RL_foot
+    joints {
+        [0] RL_hip_joint
+        [1] RL_thigh_joint
+        [2] RL_calf_joint
+    }
+}
+
+right_hind {
+    root    RR_hip_joint
+    tip     RR_foot
+    joints {
+        [0] RR_hip_joint
+        [1] RR_thigh_joint
+        [2] RR_calf_joint
+    }
+}
+
+collisions {
+    collisionSpheres {
+        [0] "FL_calf, 0.05"
+        [1] "FR_calf, 0.05"
+        [2] "RL_calf, 0.05"
+        [3] "RR_calf, 0.05"
+    }
+    collisionOffsets {
+        (0,0) 0.0
+        (0,1) 0.0
+        (0,2) -0.10
+        (1,0) 0.0
+        (1,1) 0.0
+        (1,2) -0.10
+        (2,0) 0.0
+        (2,1) 0.0
+        (2,2) -0.10
+        (3,0) 0.0
+        (3,1) 0.0
+        (3,2) -0.10
+    }
+}
