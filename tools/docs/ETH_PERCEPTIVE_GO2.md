@@ -198,3 +198,66 @@ SCENE=$HOME/unitree_mujoco/unitree_robots/go2/scene_rough_varied.xml \
   ~/ocs2_ws/run_eth_terrain.sh          # terrain + MPC + dummy + driver, detached
 VX=0.6 ~/ocs2_ws/run_eth_go2.sh         # flat, no terrain pipeline
 ```
+
+---
+
+## Update 2026-12-01 (stairs): three fixes, climbs one riser, not yet the staircase
+
+Each change measured separately on `scene_cage_stairs_real.xml` (risers at x = 1.00, 1.15,
+1.30, 1.45; 0.08 m rise, 0.15 m tread; platform top ~0.64 m base height).
+
+| | reached x | lateral max | climbed to | outcome |
+|---|---|---|---|---|
+| baseline (swingH 0.08) | 1.518 | 0.111 | z 0.32 (nothing) | diverges at riser 1 |
+| **+ swingHeight 0.12** | 1.911 | 0.076 | z 0.353 | diverges, but climbing |
+| + integrator headroom | 1.812 | 0.063 | z 0.384 | **no effect — see below** |
+| **+ muJointsPosition 5.0** | 9.382 | **4.225** | z 0.428 | no divergence, but walked AROUND |
+| **+ latched reference** | 1.712 | **0.115** | **z 0.395** | climbs riser 1, diverges at riser 2 |
+
+### 1. `swingHeight` 0.08 -> 0.12 — helped
+ETH's 0.08 is ANYmal's value; 0.12 is what the other controller needed on these exact
+stairs. Reach went 1.518 -> 1.911 m and the base started gaining height.
+
+### 2. The integrator was NOT the problem — ruled out
+The failure presents as `[IntegratorBase] Integration terminated since the maximum number of
+function calls is reached`, which reads like a step-budget shortage. It is not.
+`maxNumStepsPerSecond` 10000 -> 200000 and tolerances loosened 10x (verified applied in the
+node's own startup print) changed nothing. The recorded states immediately before the
+failure are healthy — base z 0.33-0.38, vx 0.3-0.5, roll/pitch < 4 deg, |omega| < 1 — so the
+blow-up happens inside one rollout step. **Raising an integrator limit cannot fix a genuine
+divergence**; read the error as a symptom, not a cause.
+
+### 3. The real cause was JOINT LIMITS, and it is Go2-specific
+The trajectory showed the MPC driving joints past their mechanical stops: calf to **-2.847**
+against a -2.723 bound, thigh to **3.549** against 3.491 — 46 violating samples. Past a stop
+the leg kinematics go singular and the rollout runs away.
+
+Why it is Go2-specific: **the Go2 knee range is 1.885 rad with an upper bound of -0.838**,
+i.e. it can never straighten past -48 deg. ANYmal's KFE has 2.70 rad and reaches 0. ETH's
+barrier weight `muJointsPosition 0.1` is tuned for that much roomier joint and does not hold
+the Go2's. **0.1 -> 5.0 (delta 0.01 -> 0.05): violations 46 -> 0, divergence gone, full 45 s
+run.** This is the single most important Go2 adaptation found so far.
+
+### 4. My own driver was the drift
+With the divergence fixed, the failure changed character: **4.225 m of lateral drift** — it
+walked around the staircase rather than up it (max base z 0.428, never on the platform).
+Cause was mine: the driver set the target to `current pose + v*T` every cycle, re-anchoring
+the reference to wherever the robot had drifted, so lateral error was never penalised. ETH
+does not do this — `generate2DExtrapolatedBaseReference` integrates from a FIXED
+`initialState`. Latching the origin and heading at gait start: **lateral 4.225 -> 0.115 m**,
+holding the centre line to +-0.03 m on the steps. (Exactly the same mistake, and the same
+fix, as the `TargetManager` issue in the other controller.)
+
+### Where it stands
+It now **climbs the first riser** — base z 0.326 at x=1.0 -> 0.395 at x=1.4, about one full
+8 cm step — holds the line, and then diverges at the second riser. One residual joint
+violation survives (RR_calf **over-straightening** to -0.507 against its -0.838 stop), which
+is the leg reaching too far DOWN or FORWARD rather than folding.
+
+**Next lever, and it is the same class of problem as #3:** ETH's swing planner carries
+`nominalLegExtension` and `legOverExtensionPenalty` scaled for ANYmal. The Go2's leg is
+0.426 m fully extended (0.213 thigh + 0.213 calf) against ANYmal's much longer one, so those
+defaults over-reach. They are not in the Go2 config yet, so they are at ETH's defaults.
+Set them for Go2 geometry before anything else.
+
+Rough terrain remains unaffected and clean: 10.26 m, zero divergence (above).

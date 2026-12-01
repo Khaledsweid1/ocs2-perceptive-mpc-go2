@@ -17,8 +17,16 @@ model_settings
   muSdf                         2.5
   deltaSdf                      0.005
 
-  muJointsPosition              0.1
-  deltaJointsPosition           0.01
+  ; GO2 KNEE RANGE IS MUCH TIGHTER THAN ANYMAL'S and ETH's barrier weight does not hold it.
+  ; MEASURED on the cage staircase: the calf joints go PAST their stops (q5 to -2.847
+  ; against a -2.723 bound, q4 to 3.549 against 3.491), the leg kinematics go singular and
+  ; the rollout blows up -- which presents as an integrator "max function calls" error at
+  ; the first riser and is NOT an integrator problem (raising maxNumStepsPerSecond 20x and
+  ; loosening tolerances 10x changed nothing; the recorded states just before the failure
+  ; are healthy). Go2 calf span is 1.885 rad with an upper bound of -0.838, i.e. the knee
+  ; can never straighten past -48 deg; ANYmal's KFE has 2.70 rad and reaches 0.
+  muJointsPosition              5.0
+  deltaJointsPosition           0.05
   muJointsVelocity              0.1
   deltaJointsVelocity           0.1
   muJointsTorque                1.0
@@ -92,7 +100,7 @@ model_settings
   {
     liftOffVelocity               0.2
     touchDownVelocity            -0.4
-    swingHeight                   0.08
+    swingHeight                   0.12   ; GO2: 0.08 is ANYmal's; 0.12 is what the cage stairs need
     touchdownAfterHorizon         0.2
     errorGain                     20.0
     swingTimeScale                0.15
@@ -177,11 +185,15 @@ ddp
 ; Rollout settings
 rollout
 {
-  AbsTolODE                       1e-5
-  RelTolODE                       1e-3
+  ; GO2 on DISCRETE steps: stepping onto an 8 cm riser is a stiff contact transient and
+  ; ODE45 exhausted 10000 steps/s, throwing "maximum number of function calls is reached"
+  ; at the first riser -- an INTEGRATOR failure, not a fall (roll/pitch were only 6/9 deg
+  ; and base height was healthy when it threw). Continuous rough terrain never hit it.
+  AbsTolODE                       1e-4
+  RelTolODE                       1e-2
   timeStep                        0.015
   integratorType                  ODE45
-  maxNumStepsPerSecond            10000
+  maxNumStepsPerSecond            200000
   checkNumericalStability         false
 }
 

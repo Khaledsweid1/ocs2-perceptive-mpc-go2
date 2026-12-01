@@ -34,6 +34,8 @@ class Driver(Node):
         self.pub_tgt = self.create_publisher(MpcTargetTrajectories, "anymal_mpc_target", 1)
         self.t0 = time.time()
         self.gait_sent = False
+        self.x0 = self.y0 = self.yaw0 = 0.0
+        self.t_start = 0.0
         self.rec = open(a.log, "w") if a.log else None
         if self.rec:
             # mode is the {LF,RF,LH,RH} contact bitmask; state is
@@ -65,24 +67,41 @@ class Driver(Node):
             msg.mode_sequence = [int(x) for x in seq]
             self.pub_gait.publish(msg)
             self.gait_sent = True
-            self.get_logger().info(f"gait -> {self.a.gait} modes={seq} times={sw}")
+            # LATCH the reference origin when the gait starts. The first version set the
+            # target to "current pose + v*T" every cycle, which re-anchors the reference to
+            # wherever the robot has drifted -- so lateral error is never penalised and drift
+            # integrates as a random walk. MEASURED on the cage staircase: 4.2 m of lateral
+            # drift, i.e. it walked AROUND the staircase instead of up it. ETH does not do
+            # this: generate2DExtrapolatedBaseReference integrates position from a FIXED
+            # initialState, which is what makes the base-position cost able to hold a line.
+            s0 = list(self.obs.state.value)
+            self.x0, self.y0, self.yaw0 = s0[3], s0[4], s0[2]
+            self.t_start = self.obs.time
+            self.get_logger().info(
+                f"gait -> {self.a.gait} modes={seq} times={sw}; "
+                f"reference origin latched at x={self.x0:.3f} y={self.y0:.3f} yaw={self.yaw0:.3f}")
         if not self.gait_sent:
             return
         s = list(self.obs.state.value)
         t = self.obs.time
         T = self.a.horizon
-        yaw = s[2]
-        # advance the target along the CURRENT heading; absolute roll/pitch 0.
-        tx = s[3] + self.a.vx * T * math.cos(yaw)
-        ty = s[4] + self.a.vx * T * math.sin(yaw)
+        # Integrate the reference from the LATCHED origin along the LATCHED heading, so
+        # lateral and heading error both stay in the cost. --free-yaw restores the old
+        # drift-following behaviour for an A/B.
+        yaw = s[2] if self.a.free_yaw else self.yaw0
+        d_now = self.a.vx * (t - self.t_start)
+        d_tgt = d_now + self.a.vx * T
+        cx, sy_ = math.cos(yaw), math.sin(yaw)
+        nx, ny = self.x0 + d_now * cx, self.y0 + d_now * sy_
+        tx, ty = self.x0 + d_tgt * cx, self.y0 + d_tgt * sy_
         tgt = MpcTargetTrajectories()
         tgt.time_trajectory = [t, t + T]
         for k in (0, 1):
             st = MpcState()
             v = list(s)
             v[0] = 0.0; v[1] = 0.0; v[2] = yaw
-            v[3] = s[3] if k == 0 else tx
-            v[4] = s[4] if k == 0 else ty
+            v[3] = nx if k == 0 else tx
+            v[4] = ny if k == 0 else ty
             v[5] = self.a.height
             v[6] = v[7] = v[8] = 0.0
             v[9] = self.a.vx; v[10] = 0.0; v[11] = 0.0
@@ -101,6 +120,8 @@ def main():
     p.add_argument("--stand", type=float, default=3.0)
     p.add_argument("--dur", type=float, default=40.0)
     p.add_argument("--log", default="/tmp/eth_go2_traj.csv")
+    p.add_argument("--free-yaw", action="store_true",
+                   help="follow the measured yaw instead of the latched one (old behaviour)")
     a = p.parse_args()
     rclpy.init()
     n = Driver(a)
