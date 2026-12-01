@@ -132,3 +132,69 @@ Two traps this cost an hour each:
   (exit 144). Use `pkill -x ocs2_anymal_mpc` (matches the executable name, not the cmdline).
 - **`unset PYTHONPATH` must come BEFORE sourcing ROS.** After, it strips ROS's own python
   path and the `ros2` CLI dies with "No package metadata was found for ros2cli".
+
+---
+
+## Update 2026-12-01 (final): IT RUNS ON UNEVEN TERRAIN
+
+### Correction to the previous update
+The earlier "~0.06 m/s, stride far too short, ETH's ANYmal gait timings need a Go2 retune"
+conclusion was **WRONG**. It came from a run corrupted by **4 orphaned MPC nodes** left over
+from killed attempts, all publishing to the same hardcoded `anymal_*` topics — racing
+policies that diverge the rollout almost immediately. Clean up orphans and the MPC tracks
+the commanded velocity essentially exactly. **No gait retune is needed.** This is the same
+hazard `clean_ocs2.sh` exists for, and it cost a wrong conclusion in a written report.
+
+(The self-inflicted part: `pkill -f ocs2_anymal_mpc` matches the calling shell's OWN command
+line and kills it, so the cleanup I thought was running never ran. Use `pkill -x`.)
+
+### Flat ground
+| commanded | achieved | distance | stance | roll/pitch max |
+|---|---|---|---|---|
+| 0.30 m/s | **0.303** | 8.24 m | 2.00 (clean trot) | 0.2 / 0.6 deg |
+| 0.60 m/s | **0.570** | 15.39 m | 2.00 | 0.5 / 0.8 deg |
+
+Base height holds 0.325-0.328 m with a 0.004-0.005 m standard deviation. Modes 6 and 9 at
+exactly 50/50 is a textbook trot.
+
+### Uneven terrain — `scene_rough_varied.xml` (the project's 8-zone rough course)
+**10.263 m, upright for the whole 43.9 s, ZERO divergence.** Speed 0.283 against a
+commanded 0.300 (94%); clean trot throughout; base z 0.326 +- 0.011 m; roll/pitch max
+4.0 / 3.6 deg; lateral drift 0.767 m (vs 0.129 m on flat — terrain pushes it around). The
+run ended because the drive duration expired, not because it fell.
+
+### The perceptive chain, verified link by link with `ros2 topic hz`
+| topic | rate |
+|---|---|
+| `/odom` (from `eth_obs_to_odom.py`) | 20.0 Hz |
+| `/elevation_mapping/elevation_map_raw` | 5.0 Hz |
+| **`/convex_plane_decomposition_ros/planar_terrain`** | 5.0-6.3 Hz |
+
+That last topic is exactly what ETH's `TerrainReceiverSynchronizedModule` subscribes to, and
+that module is **already wired into `QuadrupedMpcNode`** — so terrain needed no code at all,
+only the existing `convex_plane_decomposition` pipeline plus one bridge
+(`eth_obs_to_odom.py`, new) to republish the MPC's observation as `/odom` so the ray-cast
+elevation map follows the robot. Verify the rates before trusting any terrain result; the
+pipeline looks healthy when it is publishing nothing.
+
+### Still open
+1. **The discrete cage staircase defeats it.** On `scene_cage_stairs_real.xml` it walks to
+   the first riser (x=1.5 of a staircase starting at 1.0) and the rollout diverges
+   (`IntegratorBase: maximum number of function calls`). Rough, continuous terrain is fine;
+   an 8 cm step is not. First things to try: `swingHeight` 0.08 -> 0.12 (the value the other
+   controller needed for these exact stairs) and the ODE45 `maxNumStepsPerSecond`, since the
+   failure is an integrator blow-up at a contact discontinuity rather than a fall.
+2. **Lateral drift grows on terrain** (0.129 -> 0.767 m). Same architectural story as the
+   other controller, and ETH's own `Base2dReferenceTrajectory` integrates position from a
+   FIXED start rather than re-anchoring to the current pose, so the fix here is to publish
+   a proper position reference instead of my per-cycle `current + v*T` target.
+3. **Plant level.** This is still the dummy MRT, i.e. the MPC rolled out against its OWN
+   model. Good enough to benchmark the PLANNER on uneven terrain; not the same claim as a
+   MuJoCo or hardware run.
+
+### Run recipe
+```bash
+SCENE=$HOME/unitree_mujoco/unitree_robots/go2/scene_rough_varied.xml \
+  ~/ocs2_ws/run_eth_terrain.sh          # terrain + MPC + dummy + driver, detached
+VX=0.6 ~/ocs2_ws/run_eth_go2.sh         # flat, no terrain pipeline
+```

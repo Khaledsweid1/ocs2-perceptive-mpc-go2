@@ -34,10 +34,24 @@ class Driver(Node):
         self.pub_tgt = self.create_publisher(MpcTargetTrajectories, "anymal_mpc_target", 1)
         self.t0 = time.time()
         self.gait_sent = False
+        self.rec = open(a.log, "w") if a.log else None
+        if self.rec:
+            # mode is the {LF,RF,LH,RH} contact bitmask; state is
+            # [euler(3), position(3), omega(3), v(3), joints(12)]
+            self.rec.write("time,mode," + ",".join(
+                ["roll","pitch","yaw","px","py","pz","wx","wy","wz","vx","vy","vz"] +
+                ["q%d" % i for i in range(12)]) + "\n")
         self.create_timer(0.1, self._tick)
 
     def _obs(self, m):
         self.obs = m
+        # Record the observation stream OURSELVES. The dummy node's QuadrupedLogger only
+        # flushes on a clean destructor, and every walking run so far was killed before it
+        # did -- so gait quality went unmeasured. This path cannot be lost to a signal.
+        if self.rec is not None:
+            s = list(m.state.value)
+            self.rec.write("%.4f,%d,%s\n" % (m.time, m.mode,
+                           ",".join("%.6f" % v for v in s)))
 
     def _tick(self):
         if self.obs is None:
@@ -86,12 +100,14 @@ def main():
     p.add_argument("--horizon", type=float, default=1.0)
     p.add_argument("--stand", type=float, default=3.0)
     p.add_argument("--dur", type=float, default=40.0)
+    p.add_argument("--log", default="/tmp/eth_go2_traj.csv")
     a = p.parse_args()
     rclpy.init()
     n = Driver(a)
     t_end = time.time() + a.dur
     while rclpy.ok() and time.time() < t_end:
         rclpy.spin_once(n, timeout_sec=0.1)
+    if n.rec: n.rec.flush(); n.rec.close()
     n.destroy_node(); rclpy.shutdown()
 
 if __name__ == "__main__":
