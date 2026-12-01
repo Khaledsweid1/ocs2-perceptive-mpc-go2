@@ -100,7 +100,7 @@ model_settings
   {
     liftOffVelocity               0.2
     touchDownVelocity            -0.4
-    swingHeight                   0.12   ; GO2: 0.08 is ANYmal's; 0.12 is what the cage stairs need
+    swingHeight                   0.20   ; GO2 8 cm riser: swing is measured from the LIFTOFF plane, so 0.12 leaves only 4 cm over the upper tread edge
     touchdownAfterHorizon         0.2
     errorGain                     20.0
     swingTimeScale                0.15
@@ -109,6 +109,17 @@ model_settings
     previousFootholdFactor        0.333
     previousFootholdDeadzone      0.05
     previousFootholdTimeDeadzone  0.25
+
+    ; LEG REACH. These were absent from this config, so they sat at the code defaults
+    ; (SwingTrajectoryPlanner.h): nominalLegExtension 0.55 m, legOverExtensionPenalty 5.0.
+    ; 0.55 m is ANYmal's; THE GO2'S LEG IS ONLY 0.426 m FULLY EXTENDED (0.213 thigh +
+    ; 0.213 calf), so the over-extension guard sat BEYOND the robot's physical maximum and
+    ; could never activate -- foothold selection was free to choose targets the Go2 cannot
+    ; reach, which is how RR_calf ended up over-STRAIGHTENING to -0.507 against its -0.838
+    ; stop and taking the rollout singular at the second riser.
+    ; 0.38 m is 89% of full extension: room to reach up a step, clear of the singularity.
+    nominalLegExtension           0.38
+    legOverExtensionPenalty       10.0
   }
 }
 

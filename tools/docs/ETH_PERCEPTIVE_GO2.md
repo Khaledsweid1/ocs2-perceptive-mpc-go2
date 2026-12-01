@@ -261,3 +261,61 @@ defaults over-reach. They are not in the Go2 config yet, so they are at ETH's de
 Set them for Go2 geometry before anything else.
 
 Rough terrain remains unaffected and clean: 10.26 m, zero divergence (above).
+
+---
+
+## Update 2026-12-01 (leg extension + swing height): rough terrain improved, staircase still unsolved
+
+### The leg-extension finding was real but the fix was NEUTRAL
+`nominalLegExtension` and `legOverExtensionPenalty` were absent from the config, so they sat
+at the code defaults in `SwingTrajectoryPlanner.h`: **0.55 m** and 5.0. 0.55 m is ANYmal's,
+and **the Go2's leg is only 0.426 m fully extended** (0.213 thigh + 0.213 calf) — so the
+over-extension guard was set BEYOND the robot's physical maximum and could never activate.
+That looked like a clean explanation for RR_calf over-straightening.
+
+Setting 0.38 m (89% of full extension) and raising the penalty to 10.0 **changed nothing**:
+reach 1.712 -> 1.613 m, max base z 0.395 -> 0.383, same divergence. Verified applied in the
+node's startup print. So the inert guard was real, but it was not the binding mechanism —
+**a correct diagnosis of a latent bug is not the same as finding the cause.**
+
+### swingHeight 0.12 -> 0.20 got furthest, but turns a quiet death into a tip
+Swing height is measured from the LIFTOFF plane, so stepping up an 8 cm riser with 0.12
+leaves only 4 cm over the upper tread edge. 0.20 gave the furthest reach yet (**x=1.992**,
+base z +0.07) but it then **tipped** — roll 54.6 deg, pitch 27.3 deg — rather than dying
+quietly in the integrator.
+
+### Net on the cage staircase, after four targeted fixes
+| fix | effect |
+|---|---|
+| swingHeight 0.08 -> 0.12 -> 0.20 | helped reach: 1.518 -> 1.911 -> 1.992 m |
+| **muJointsPosition 0.1 -> 5.0** | **decisive for the divergence** (violations 46 -> 0) |
+| **latched reference** | **decisive for drift** (4.225 -> 0.115 m) |
+| integrator headroom | neutral — ruled the integrator out |
+| nominalLegExtension 0.55 -> 0.38 | neutral |
+
+It climbs roughly one 8 cm riser (base z 0.326 -> 0.394) holding the centre line to ~0.05 m,
+then tips or diverges. **Not solved.**
+
+### Why this may be closer to a capability limit than a tuning gap
+**8 cm is 25% of the Go2's 0.32 m standing height.** The same proportion on ANYmal (0.57 m
+standing) would be a **14 cm** step. ETH's published perceptive-MPC parameters, gait timings
+and swing settings are all tuned at the ANYmal proportion, so the cage staircase asks this
+formulation for a proportionally much larger step than it was designed around. Four
+independent, well-motivated parameter fixes each moved the reach and none summited. Before
+spending more on tuning, test the proportion directly: run a staircase with **4-5 cm**
+risers (`scene_rough_varied` already contains 5 cm steps and it crosses those fine over
+10 m). If 5 cm summits and 8 cm never does, the honest conclusion is a scale limit, and the
+thesis statement is about terrain difficulty rather than a missing parameter.
+
+### ROUGH TERRAIN: no regression — strictly BETTER with the stairs-tuned config
+| | before | after |
+|---|---|---|
+| distance | 10.263 m | **11.215 m** |
+| speed (cmd 0.300) | 0.283 | **0.302** |
+| lateral drift | 0.767 m | **0.066 m** (12x) |
+| roll/pitch max | 4.0 / 3.6 deg | 3.7 / 2.9 deg |
+| divergence | none | none |
+
+The latched reference fixed drift on rough terrain too, which was not the reason it was
+added. **This config is the one to use** — it is better than the original on the terrain
+that works, and no worse on the staircase that does not.
