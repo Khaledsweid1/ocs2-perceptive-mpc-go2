@@ -24,6 +24,38 @@ GAITS = {  # name: (modeSequence, switchingTimes) — ETH's own gait.info values
     "dynamic_walk": ([13, 5, 7, 14, 10, 11],    [0.0, 0.2, 0.3, 0.5, 0.7, 0.8, 1.0]),
 }
 
+class TerrainProbe:
+    """Terrain height under a point, by ray-casting the same scene XML the elevation
+    publisher uses. ETH adapt their desired base height to the terrain plane
+    (adaptDesiredPositionHeightToTerrain); without the terrain map in this process this
+    samples the same geometry the perception pipeline is built from. For a PLANNER-level
+    benchmark that is the same information; on a real robot it would come from the map."""
+
+    def __init__(self, scene):
+        self.ok = False
+        if not scene:
+            return
+        try:
+            import mujoco
+            self.mj = mujoco
+            self.model = mujoco.MjModel.from_xml_path(scene)
+            self.data = mujoco.MjData(self.model)
+            mujoco.mj_forward(self.model, self.data)
+            self.ok = True
+        except Exception as e:
+            print("TerrainProbe disabled: %s" % e)
+
+    def height(self, x, y, fallback=0.0):
+        if not self.ok:
+            return fallback
+        import numpy as np
+        pnt = np.array([x, y, 3.0])
+        vec = np.array([0.0, 0.0, -1.0])
+        gid = np.zeros(1, dtype=np.int32)
+        d = self.mj.mj_ray(self.model, self.data, pnt, vec, None, 1, -1, gid)
+        return (3.0 - d) if d >= 0 else fallback
+
+
 class Driver(Node):
     def __init__(self, a):
         super().__init__("eth_go2_driver")
@@ -34,6 +66,8 @@ class Driver(Node):
         self.pub_tgt = self.create_publisher(MpcTargetTrajectories, "anymal_mpc_target", 1)
         self.t0 = time.time()
         self.gait_sent = False
+        self.probe = TerrainProbe(a.scene)
+        self.z_ref = a.height
         self.x0 = self.y0 = self.yaw0 = 0.0
         self.t_start = 0.0
         self.rec = open(a.log, "w") if a.log else None
@@ -85,6 +119,18 @@ class Driver(Node):
         s = list(self.obs.state.value)
         t = self.obs.time
         T = self.a.horizon
+        # Base-height reference. Preferred: stance height ABOVE THE LOCAL TERRAIN, which
+        # is what ETH does. Commanding an absolute world z is wrong the moment the ground
+        # rises (measured: clearance collapsed 0.316 -> 0.060 m climbing the stairs, i.e.
+        # the robot was told to crouch by exactly the terrain height, and on the 8 cm
+        # staircase that demands the base sit AT the platform surface). Falling back to
+        # following the measured height removes the impossible target but gives no height
+        # authority, so the body still sags. Low-pass the TERRAIN, not the robot.
+        if self.probe.ok:
+            tz = self.probe.height(s[3], s[4], fallback=0.0)
+            self.z_ref += 0.25 * ((tz + self.a.height) - self.z_ref)
+        else:
+            self.z_ref += 0.1 * (s[5] - self.z_ref)
         # Integrate the reference from the LATCHED origin along the LATCHED heading, so
         # lateral and heading error both stay in the cost. --free-yaw restores the old
         # drift-following behaviour for an A/B.
@@ -102,7 +148,19 @@ class Driver(Node):
             v[0] = 0.0; v[1] = 0.0; v[2] = yaw
             v[3] = nx if k == 0 else tx
             v[4] = ny if k == 0 else ty
-            v[5] = self.a.height
+            # BASE HEIGHT. The first version commanded an ABSOLUTE world z (0.32), which
+            # is wrong the moment the ground rises: measured on the 5 cm staircase the
+            # clearance above terrain fell 0.316 -> 0.170 m as it climbed, i.e. the robot
+            # was being told to crouch by exactly the terrain height. On the 8 cm staircase
+            # that means commanding the base to sit AT the 0.32 m platform surface -- a
+            # physically impossible target, and the likely real cause of the tip/divergence
+            # there. ETH does not do this: adaptDesiredPositionHeightToTerrain offsets the
+            # desired height by the terrain under the robot.
+            # Without the terrain map in this process, follow the measured height with a
+            # slow filter and let the MPC's own contact constraints set the stance: the
+            # reference stops fighting the ground while the z cost (weight 1500) still
+            # damps vertical excursions. --height-abs restores the old behaviour.
+            v[5] = self.a.height if self.a.height_abs else self.z_ref
             v[6] = v[7] = v[8] = 0.0
             v[9] = self.a.vx; v[10] = 0.0; v[11] = 0.0
             st.value = [float(x) for x in v]
@@ -120,6 +178,10 @@ def main():
     p.add_argument("--stand", type=float, default=3.0)
     p.add_argument("--dur", type=float, default=40.0)
     p.add_argument("--log", default="/tmp/eth_go2_traj.csv")
+    p.add_argument("--scene", default=None,
+                   help="scene XML to ray-cast for terrain height under the robot")
+    p.add_argument("--height-abs", action="store_true",
+                   help="command an ABSOLUTE world base height (old, wrong on rising terrain)")
     p.add_argument("--free-yaw", action="store_true",
                    help="follow the measured yaw instead of the latched one (old behaviour)")
     a = p.parse_args()

@@ -319,3 +319,69 @@ thesis statement is about terrain difficulty rather than a missing parameter.
 The latched reference fixed drift on rough terrain too, which was not the reason it was
 added. **This config is the one to use** — it is better than the original on the terrain
 that works, and no worse on the staircase that does not.
+
+---
+
+## Update 2026-12-01 (the 5 cm test): THE 8 cm STAIRCASE IS SOLVED — and the bug was mine
+
+### What the 5 cm test actually revealed
+The 5 cm staircase traversed on the first try (11.4 m, upright 45.5 s, zero divergence), so
+the obvious reading was "confirmed: 8 cm is a scale limit". It was not. The clearance profile
+gave it away — base height ABOVE the terrain collapsed as it climbed:
+
+| x | terrain | base z | clearance |
+|---|---|---|---|
+| 1.00 | 0.00 | 0.316 | **0.316** |
+| 1.38 | 0.15 | 0.350 | 0.200 |
+| 1.70 | 0.20 | 0.370 | **0.170** |
+| 2.60 | 0.00 | 0.321 | 0.321 |
+
+The robot was crouching by exactly the terrain height, because **my driver commanded an
+ABSOLUTE world base height** (`v[5] = 0.32`). ETH does not: their command path applies
+`adaptDesiredPositionHeightToTerrain`, offsetting the desired height by the terrain under
+the robot. On the 8 cm staircase, whose platform is 0.32 m, that bug demands the base sit
+**AT the platform surface** — a physically impossible target. That, not any capability
+limit, is what tipped and diverged it.
+
+### The fix, and the result
+`TerrainProbe` in the driver ray-casts the same scene the elevation publisher samples and
+commands stance height **above the local terrain** (`--scene=`). On the 8 cm cage staircase:
+
+| x | terrain | base z | clearance |
+|---|---|---|---|
+| 1.00 | 0.00 | 0.370 | 0.370 |
+| 1.23 | 0.16 | 0.395 | 0.235 |
+| **1.70** | **0.32** | **0.599** | **0.279** |
+| 2.33 | 0.08 | 0.469 | 0.389 |
+| 2.60 | 0.00 | 0.372 | 0.372 |
+
+**Max base z 0.632 against a summit of ~0.64 — it goes up all four 8 cm risers, across the
+platform, down the far side, and keeps walking to 11.4 m, upright for 45 s with no
+divergence. Reproduced twice (0.632 and 0.632, platform clearance 0.279 and 0.281).**
+Clean trot throughout. Cost: roll/pitch reach 21.6/29.7 deg on the steps (2 deg on flat) and
+lateral drift 0.18-0.21 m, both well inside the 0.5 m staircase half-width.
+
+### Retract the scale-limit conclusion
+The previous entry argued this was "closer to a capability limit than a tuning gap" because
+8 cm is 25% of the Go2's standing height. **That was wrong.** Four parameter fixes had each
+moved the reach without summiting, which looked like an asymptote; in fact a single bug in my
+own command path was making the target impossible, and the ceiling moved the moment it was
+removed. Lesson: *diminishing returns from tuning is not evidence of a capability limit* —
+it can equally mean the thing being tuned is not the thing that is wrong.
+
+The 5 cm test was still worth running: it was the measurement that exposed the real bug, just
+not in the way it was designed to.
+
+### NOT yet verified
+The rough-terrain regression with the height fix. The run was lost to a harness timing issue
+(the driver's `TerrainProbe` spends most of its startup loading the large `scene_rough_varied`
+XML into mujoco, so the MRT's window expired first). Rough terrain measured 11.2 m clean with
+the latched reference BEFORE this change; re-run it with a longer MRT window, or load the
+probe lazily, before quoting rough numbers for this config.
+
+### Harness traps that cost real time today
+- **`pkill -f <pattern>` matches the calling shell's OWN command line** and kills it when the
+  pattern appears in the command being run. It bit three separate times, silently eating runs
+  that appeared to launch. Use `pkill -x`, or do the cleanup inside a script file.
+- **Overlapping driver processes corrupt the CSV with NUL bytes** — two writers at
+  independent file offsets. Looks like file corruption; is really a missing predecessor kill.
