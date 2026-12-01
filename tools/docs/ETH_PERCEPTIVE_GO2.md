@@ -88,3 +88,47 @@ noting because it looks like a 17% modelling bug if you read only the head of th
 The existing `ocs2_quadruped_controller` work is not wasted — it is the only path that
 currently drives a plant (unitree_mujoco over DDS) and it climbs the cage staircase ~2/6.
 Keep it as the deployable baseline while this becomes the formulation-faithful one.
+
+---
+
+## Update 2026-12-01 (later): it WALKS, but gait quality is not yet measured
+
+`drive_eth_go2.py` (new) — ETH ships only KEYBOARD command nodes
+(`ModeSequenceKeyboard`, `TargetTrajectoriesKeyboardPublisher`), which cannot be scripted
+or swept, so this publishes the two command topics directly and a run becomes repeatable.
+Details that took digging:
+- the topic namespace is hardcoded `"anymal"` in `QuadrupedMpcNode.cpp` and
+  `QuadrupedDummyNode.cpp` regardless of robot, so a Go2 MPC listens there — ETH's own
+  command nodes work against it unchanged;
+- a gait goes to `anymal_mpc_mode_schedule` as an `ocs2_msgs/ModeSchedule` whose
+  `event_times` carries the FULL normalised switching times (n+1) and `mode_sequence` the
+  n modes (`createModeSequenceTemplateMsg`);
+- mode numbers are a `{LF,RF,LH,RH}` contact bitmask, STANCE=15 — trot is `[9, 6]`;
+- target state layout is `[euler(3), position(3), omega(3), v(3), joints(12)]`.
+
+**Result: commanded trot at vx=0.3 makes it walk.** First attempt reached **x = 3.118 m
+with lateral y = 0.005 m** (excellent line-holding) before the rollout diverged at
+t ~= 53 s. Later runs ran 40-85 s of simulated time with MPC policies flowing and no
+divergence at all.
+
+**NOT yet measured: gait quality (speed, stance pattern, tilt).** The trajectory log only
+flushes on a clean `QuadrupedLogger` destruction, and in the walking runs the node was
+killed before it flushed, so the numbers above come from the divergence exception's state
+dump rather than a log. Fix the shutdown path (or add a periodic flush) before quoting any
+gait metric.
+
+**Expected next problem:** ETH's gait TIMINGS and `tracking_cost_weights` are tuned for a
+~50 kg ANYmal with much longer legs. The one speed estimate available (3.1 m in ~50 s,
+~0.06 m/s against a commanded 0.3) suggests the Go2 is taking far too short a stride —
+exactly the `stride = commanded velocity x gait period` issue already documented for the
+other controller. Retune the gait period and the base-tracking weights for Go2 scale.
+
+### Run recipe
+```bash
+GAIT=trot VX=0.3 DUR=26 ~/ocs2_ws/run_eth_go2.sh     # detached; logs /tmp/r4_*.log
+```
+Two traps this cost an hour each:
+- **`pkill -f ocs2_anymal_mpc` matches the calling shell's own command line** and kills it
+  (exit 144). Use `pkill -x ocs2_anymal_mpc` (matches the executable name, not the cmdline).
+- **`unset PYTHONPATH` must come BEFORE sourcing ROS.** After, it strips ROS's own python
+  path and the `ros2` CLI dies with "No package metadata was found for ros2cli".
